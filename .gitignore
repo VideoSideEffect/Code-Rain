@@ -1,0 +1,14 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Local offline self-signed LAN TLS certificates (auto-generated on start)
+.lan-certs/
+
+# Local reference archive & OS artifacts
+iedvesma no Arena/
+1111_vecas_drukas_novelejumi.txt
+.DS_Store
+*.log
+.env
+.env.local
