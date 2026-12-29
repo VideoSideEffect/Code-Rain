@@ -46,6 +46,7 @@ export interface SceneParams {
   mantraShare: number;
   kineticWarmth: number;
   relief: number;
+  lineDensity: number;
   airRain: number;
   deityParticles: number;
   lightRays: number;
@@ -55,6 +56,8 @@ export interface SceneParams {
   dofFocusOffset: number;
   dofAutoFocus: boolean;
   vintageWarmth: number;
+  saturation: number;
+  crtMicroMask: number;
   shadows: number;
   reflections: number;
   geometry: number;
@@ -621,6 +624,7 @@ export class Renderer {
         .f("uRelief", relief)
         .f("uRainT", s.rainT)
         .f("uTailK", p.tailLen)
+        .f("uLineDensity", s.lineDensity)
         .f("uFloor", ori.floorY)
         .f("uShadow", p.shadow * s.shadows)
         .f("uShadowSoft", s.shadowSoftness)
@@ -657,7 +661,8 @@ export class Renderer {
         .m4("uVP", vp)
         .tex("uAtlasTex", 1, this.atlas)
         .f2("uAtlas", ATLAS_COLS, ATLAS_ROWS)
-        .i("uRandomCount", RANDOM_GLYPHS);
+        .i("uRandomCount", RANDOM_GLYPHS)
+        .f("uCrtMicro", s.crtMicroMask);
 
     // ── Pass 1: 3D Living Code Scene -> MRT (Color RGBA16F + Optical CoC RG16F) ──
     gl.bindVertexArray(this.vao);
@@ -900,6 +905,8 @@ export class Renderer {
       .f("uBloomAmt", 0.30 * p.bloom * s.glow)
       .f("uStreakAmt", 0.34 * p.streak * s.anamorphicFlare * s.glow)
       .f("uVintageWarmth", s.vintageWarmth)
+      .f("uSaturation", s.saturation)
+      .f("uCrtMicro", s.crtMicroMask)
       .f("uExposure", s.exposure)
       .f("uScanlines", s.scanlines)
       .f("uPower", s.power);

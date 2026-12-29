@@ -1303,7 +1303,23 @@ function ProjectorConsole() {
                 onChange={(v) => set("kineticWarmth", v)}
               />
               <Slider label={str.relief} value={settings.relief} min={0} max={2} onChange={(v) => set("relief", v)} />
-              <Slider label={str.rainSpeed} value={settings.rainSpeed} min={0.2} max={2.4} onChange={(v) => set("rainSpeed", v)} />
+              <Slider
+                label={str.rainSpeed}
+                value={settings.rainSpeed}
+                min={0.08}
+                max={3.5}
+                step={0.02}
+                format={(v) => `×${v.toFixed(2)}`}
+                onChange={(v) => set("rainSpeed", v)}
+              />
+              <Slider
+                label={str.lineDensity}
+                value={settings.lineDensity}
+                min={0.25}
+                max={1.8}
+                format={pct}
+                onChange={(v) => set("lineDensity", v)}
+              />
               <Slider label={str.airRain} value={settings.airRain} min={0} max={2.2} onChange={(v) => set("airRain", v)} />
               <Slider
                 label={str.deityParticles}
@@ -1338,6 +1354,22 @@ function ProjectorConsole() {
                 min={0}
                 max={2.0}
                 onChange={(v) => set("vintageWarmth", v)}
+              />
+              <Slider
+                label={str.saturation}
+                value={settings.saturation}
+                min={0.2}
+                max={2.0}
+                format={pct}
+                onChange={(v) => set("saturation", v)}
+              />
+              <Slider
+                label={str.crtMicroMask}
+                value={settings.crtMicroMask}
+                min={0}
+                max={1.8}
+                format={pct}
+                onChange={(v) => set("crtMicroMask", v)}
               />
               <Slider label={str.shadows} value={settings.shadows} min={0} max={1.6} onChange={(v) => set("shadows", v)} />
               <Slider

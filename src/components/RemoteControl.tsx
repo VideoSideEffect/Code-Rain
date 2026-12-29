@@ -373,11 +373,16 @@ export function RemoteControl() {
           <h2 className="text-[11px] font-semibold uppercase tracking-wider text-amber-200/85">
             {t.secAlchemy}
           </h2>
+          <Slider label={t.rainSpeed} value={settings.rainSpeed} min={0.08} max={3.5} step={0.02} format={(v) => `×${v.toFixed(2)}`} onChange={(v) => set("rainSpeed", v)} />
+          <Slider label={t.lineDensity} value={settings.lineDensity} min={0.25} max={1.8} format={pct} onChange={(v) => set("lineDensity", v)} />
+          <Slider label={t.deityParticles} value={settings.deityParticles} min={0} max={2.2} onChange={(v) => set("deityParticles", v)} />
+          <Slider label={t.saturation} value={settings.saturation} min={0.2} max={2.0} format={pct} onChange={(v) => set("saturation", v)} />
+          <Slider label={t.crtMicroMask} value={settings.crtMicroMask} min={0} max={1.8} format={pct} onChange={(v) => set("crtMicroMask", v)} />
           <Slider label={t.lightRays} value={settings.lightRays} min={0} max={2.2} onChange={(v) => set("lightRays", v)} />
           <Slider label={t.kineticWarmth} value={settings.kineticWarmth} min={0} max={2.2} onChange={(v) => set("kineticWarmth", v)} />
           <Slider label={t.spatialPlacement} value={settings.spatialPlacement} min={0} max={1.5} onChange={(v) => set("spatialPlacement", v)} />
           <Slider label={t.geoInteraction} value={settings.geoInteraction} min={0} max={2.0} onChange={(v) => set("geoInteraction", v)} />
-          <Slider label={t.dofStrength} value={settings.dofStrength} min={0} max={1.8} onChange={(v) => set("dofStrength", v)} />
+          <Slider label={t.dofStrength} value={settings.dofStrength} min={0} max={2.0} onChange={(v) => set("dofStrength", v)} />
           <Slider label={t.glow} value={settings.glow} min={0} max={2.2} onChange={(v) => set("glow", v)} />
         </section>
       </div>

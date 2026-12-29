@@ -107,14 +107,14 @@ void main() {
   mask *= lampSuppress;
   motion *= lampSuppress;
 
-  float presence = mix(p.r, mask, 1.0 - exp(-uDt * (mask > p.r ? 20.0 : 10.5)));
+  float presence = mix(p.r, mask, 1.0 - exp(-uDt * (mask > p.r ? 12.5 : 4.2)));
 
-  // Silky exponential kinetic trail ("pagaisinājums") with crisp gesture latching
-  float trail = p.g * exp(-uDt / max(0.16, uTrailTau));
-  bool latch = motion > 0.20 && motion > trail + 0.09;
+  // Silky exponential kinetic trail ("pagaisinājums") with soft peak & lingering fade-out
+  float trail = p.g * exp(-uDt / max(0.24, uTrailTau));
+  bool latch = motion > 0.18 && motion > trail + 0.08;
   if (latch) {
-    trail = max(trail, min(1.0, motion * 1.15));
-  } else if (motion > 0.38) {
+    trail = mix(trail, min(1.0, motion * 1.16), 1.0 - exp(-uDt * 14.0));
+  } else if (motion > 0.34) {
     trail = max(trail, motion * 0.86);
   }
   trail *= lampSuppress;
@@ -147,7 +147,7 @@ uniform vec3 uGeoCenter;
 uniform float uGeoHalf, uGeoInteract;
 uniform vec3 uGeoColor;
 uniform vec3 uFlow;
-uniform float uRelief, uRainT, uTailK, uFloor, uShadow, uShadowSoft;
+uniform float uRelief, uRainT, uTailK, uLineDensity, uFloor, uShadow, uShadowSoft;
 uniform float uFocalDist, uDofStrength, uKineticWarmth;
 uniform float uRayGain, uGoldAmt, uEchoPhase, uEnergy;
 uniform float uRoomDepth, uHorizonY, uSpatialPlacement;
@@ -166,22 +166,35 @@ float hash(int a, int b, int c) {
   return float(n >> 8u) / 16777216.0;
 }
 
-/* Readable Top-to-Bottom Matrix Rain:
-   Bright leading glyph head falls downward (row 0 -> max) writing each poetic sentence from top
-   to bottom, followed by a silky 14..22-character luminous phosphor reading tail! */
+/* Readable Top-to-Bottom Matrix Rain with Soft In-Out Incandescent Fade:
+   Smooth ease-in ramp before the leading glyph blooms bright, followed by a long, silky,
+   clearly perceptible fade-out tail so every Latvian poetic phrase is effortless to read! */
 vec3 rain(int col, int row, int seed, float t) {
-  float speed = mix(2.2, 6.2, hash(col, seed, 1));
-  float period = floor(mix(32.0, 74.0, hash(col, seed, 2)));
+  float speed = mix(1.05, 2.85, hash(col, seed, 1));
+  float period = floor(mix(36.0, 82.0, hash(col, seed, 2)));
   float p = t * speed + hash(col, seed, 3) * period * 7.0 - float(row);
   float d = mod(p, period);
   float cycle = floor((p + 1.0) / period);
-  float ramp = smoothstep(period - 1.15, period, d);
-  float tailLen = uTailK * mix(7.8, 17.5, hash(col, seed, 4));
-  // Smooth reading plateau behind the leading head so entire vertical phrases read clearly!
-  float plateau = smoothstep(tailLen * 1.45, 0.0, d) * 0.42;
-  float tail = clamp(exp(-d / max(2.2, tailLen)) * 0.88 + plateau, 0.0, 1.0);
-  float head = exp(-d * d * 0.85);
-  return vec3(max(tail, ramp), max(head, ramp), cycle);
+
+  // Soft fade-in anticipation before the bright leading flare
+  float fadeIn = smoothstep(period - 3.8, period, d);
+  // Warm incandescent flare peak that blooms smoothly rather than snapping
+  float head = exp(-pow(d - 0.35, 2.0) * 0.42);
+  // Long, silky, clearly perceptible exponential + plateau fade-out tail (16..28 readable chars)
+  float tailLen = uTailK * mix(9.2, 20.5, hash(col, seed, 4));
+  float expFade = exp(-d / max(2.4, tailLen));
+  float smoothFade = pow(smoothstep(tailLen * 2.15, 0.0, d), 1.35);
+  float tail = clamp(expFade * 0.72 + smoothFade * 0.42, 0.0, 1.0);
+  // Gentle fade-out at the very end of the cycle so drops never clip abruptly
+  tail *= smoothstep(period - 0.6, period - 5.0, d);
+  return vec3(max(tail, fadeIn * 0.65), max(head, fadeIn * 0.45), cycle);
+}
+
+/* Smooth column line-density gate so adjusting line count fades streams in/out cleanly */
+float lineGate(int col, int seed, float baseShare) {
+  float h = hash(col, seed, 9);
+  float cutoff = clamp(baseShare * uLineDensity, 0.05, 1.0);
+  return smoothstep(cutoff + 0.06, cutoff - 0.06, h);
 }
 
 /* Multi-directional spatial Matrix flow (keeps downward reading direction crisp & primary) */
@@ -456,15 +469,24 @@ flat in float vCoc;
 layout(location = 0) out vec4 oColor;
 layout(location = 1) out vec2 oCoc;
 uniform sampler2D uAtlasTex;
+uniform float uCrtMicro;
 
 void main() {
   // Subtle mipmap clarity bias + soft radial bokeh cushion when out of focus
-  float lodBias = -0.58 + vCoc * 1.15;
+  float lodBias = -0.58 + vCoc * 1.25;
   float a = texture(uAtlasTex, vUv, lodBias).r;
-  float soft = mix(1.0, smoothstep(1.35, 0.25, length(vQ)), vCoc * 0.45);
+  float soft = mix(1.0, smoothstep(1.38, 0.22, length(vQ)), vCoc * 0.48);
   a *= soft;
   if (a < 0.015) discard;
-  vec3 rgb = vColor * a;
+
+  // Authentic vintage CRT phosphor micro-cell texture inside every crisp letter & deity emblem
+  // (melts organically into smooth optical bokeh as the glyph goes out of focus!)
+  float focusSharp = clamp(1.0 - vCoc * 1.35, 0.0, 1.0);
+  float cellY = 0.5 + 0.5 * sin(vQ.y * 25.1327); // 8 fine phosphor scanlines per glyph
+  float cellX = 0.5 + 0.5 * sin(vQ.x * 18.8495); // subtle vertical phosphor dot pitch
+  float microDot = mix(1.0, (0.76 + 0.24 * cellY) * (0.86 + 0.14 * cellX), clamp(uCrtMicro * 0.65, 0.0, 1.0) * focusSharp);
+
+  vec3 rgb = vColor * a * microDot;
   float w = max(rgb.r, max(rgb.g, rgb.b));
   oColor = vec4(rgb, 1.0);
   oCoc = vec2(vCoc * w, w);
@@ -676,11 +698,15 @@ void main() {
   vec3 ray = goldenLightRays(pos);
   vec3 spill = hotLight(pos);
 
+  float airGate = lineGate(s, 140, 0.78);
+  if (airGate <= 0.01) { cull(); return; }
+
   float depthDist = max(1.0, length(uCam - pos));
-  float depthFade = exp(-max(0.0, depthDist - 13.0) * 0.040);
+  // Richer 3D cinema aerial depth separation
+  float depthFade = exp(-max(0.0, depthDist - 11.5) * 0.052) * smoothstep(2.2, 5.0, depthDist);
   float shadowLift = mix(1.0, 0.36, sh);
 
-  float b = (rn.x * 0.42 + rn.y * 0.84) * uAirAmt * depthFade * shadowLift * (1.0 - 0.94 * occ);
+  float b = (rn.x * 0.44 + rn.y * 0.86) * uAirAmt * airGate * depthFade * shadowLift * (1.0 - 0.94 * occ);
   b *= (1.0 + gField * 0.95 + pulse * 0.45 + pi.w * 0.55);
   if (b < 0.008) { cull(); return; }
 
@@ -746,14 +772,18 @@ void main() {
   vec3 ray = goldenLightRays(pos);
   vec3 spill = hotLight(pos);
 
-  // Soft lamp-filament twinkle & fade cleanly at floor/ceiling edges
-  float vEdge = smoothstep(uFloor, uFloor + 1.2, pos.y) * smoothstep(uFloor + ySpan, uFloor + ySpan - 1.4, pos.y);
-  float twinkle = 0.52 + 0.48 * sin(uTime * mix(0.9, 2.4, h5) + h1 * 25.0);
-  float depthFade = exp(-max(0.0, length(uCam - pos) - 10.0) * 0.045);
+  // Soft lamp-filament lifecycle: gentle ease-in -> bright golden peak -> long lingering fade-out!
+  float life = fract(h2 + uTime * (riseSpeed / ySpan));
+  float fadeIn = smoothstep(0.0, 0.24, life);
+  float fadeOut = pow(smoothstep(1.0, 0.38, life), 1.45);
+  float flarePeak = exp(-pow((life - 0.26) * 4.8, 2.0)) * 0.72;
+  float env = fadeIn * fadeOut;
+  float twinkle = 0.62 + 0.38 * sin(uTime * mix(0.65, 1.8, h5) + h1 * 25.0);
+  float depthFade = exp(-max(0.0, length(uCam - pos) - 9.5) * 0.050);
 
-  float b = (0.34 + 0.52 * twinkle + pi.w * 0.85 + gField * 0.85 + pulse * 0.55) * uParticleAmt * vEdge * depthFade;
+  float b = (0.34 + 0.42 * twinkle + flarePeak + pi.w * 0.85 + gField * 0.85 + pulse * 0.55) * env * uParticleAmt * depthFade;
   b *= (1.0 - 0.86 * occ);
-  if (b < 0.01) { cull(); return; }
+  if (b < 0.008) { cull(); return; }
 
   // Warm vintage lamp-gold & phosphor-emerald patina on every drifting deity particle!
   vec3 baseTint = mix(uBase * 1.05, uKineticHot, 0.35 + 0.45 * h4);
@@ -941,16 +971,23 @@ void main() {
 
   // Uniform physical glyph dimensions (0.236m x 0.295m -> exact 64:80 aspect) across ALL spatial layers!
   size = vec2(0.236, 0.295);
+  float colPresence = 1.0;
   if (uKind == 0) {
-    pos = branchWallPos(f, zJitter * 0.5, 1.0);
+    colPresence = lineGate(i, seed, 0.86);
+    if (colPresence <= 0.01) { cull(); return; }
+    pos = branchWallPos(f, zJitter * 0.85, 1.0);
   } else if (uKind == 1) {
-    if (colHash > 0.52) { cull(); return; }
-    pos = branchWallPos(f, zJitter, 0.0);
+    colPresence = lineGate(i, seed, 0.54);
+    if (colPresence <= 0.01) { cull(); return; }
+    pos = branchWallPos(f, zJitter * 1.25, 0.0);
   } else if (uKind == 2) {
+    colPresence = lineGate(i, seed, 0.88);
+    if (colPresence <= 0.01) { cull(); return; }
     pos = vec3(mix(-15.5, 15.5, f.x), uFloor, mix(-5.4, 6.6, f.y));
     ay = vec3(0, 0, -1);
   } else {
-    if (colHash > 0.36) { cull(); return; }
+    colPresence = lineGate(i, seed, 0.36);
+    if (colPresence <= 0.01) { cull(); return; }
     pos = vec3(mix(-11.5, 11.5, f.x), mix(8.2, uFloor, f.y), 3.4 + colHash * 6.8);
   }
 
@@ -964,11 +1001,14 @@ void main() {
   vec3 ray = goldenLightRays(pos);
   vec3 spill = hotLight(pos);
 
+  // Subtle 3D aerial perspective depth separation so walls, mid-veils, dancers & foreground feel truly deep
+  float camDist = length(uCam - pos);
+  float cinemaDepth = exp(-max(0.0, camDist - 12.5) * 0.036);
+
   if (uKind == 0) {
     vec2 k = (pos.xy - vec2(-uLight.x * 0.25, 1.2)) / vec2(12.0, 8.0);
     float lamp = exp(-dot(k, k));
-    float active_ = step(colHash, 0.88);
-    b = 0.022 + lamp * 0.075 + active_ * (rn.x * 0.30 + rn.y * 0.48);
+    b = (0.020 + lamp * 0.072 + rn.x * 0.32 + rn.y * 0.50) * colPresence * cinemaDepth;
     float sh = lightShadow(pos);
     float shadowLift = mix(1.0, 0.28, sh);
     b *= shadowLift * (1.0 - 0.90 * viewOcclusion(pos)) * (1.0 + gField * 0.9 + pulse * 0.38 + pi.w * 0.45);
@@ -979,7 +1019,7 @@ void main() {
     col += ray * (0.48 + 0.68 * rn.x + 0.48 * rn.y) + spill * 0.52;
   } else if (uKind == 1) {
     float isMantra = step(hash(i, seed, 11), uMantraShare);
-    b = rn.x * (0.30 + 0.12 * isMantra) + rn.y * 0.56;
+    b = (rn.x * (0.32 + 0.12 * isMantra) + rn.y * 0.58) * colPresence * cinemaDepth;
     float sh = lightShadow(pos);
     b *= mix(1.0, 0.30, sh) * (1.0 - 0.94 * viewOcclusion(pos)) * (1.0 + gField * 1.05 + pulse * 0.42 + pi.w * 0.55);
     col = emeraldCodeColor(uBase * 0.96, rn.x, rn.y * 0.88);
@@ -1148,15 +1188,17 @@ void main() {
     tint = uRayColor;
   }
 
+  // Soft velvety light-fixture envelope: silky ease-in and lingering feather-out
+  float breath = 0.86 + 0.14 * sin(uTime * 0.52 + float(vId) * 2.15);
   if (uHalo == 1) {
     float r = dot(vQ, vQ);
-    a = (exp(-r * 11.0) * 0.42 + exp(-r * 3.0) * 0.10) * max(0.0, 1.0 - r);
+    a = (exp(-r * 8.5) * 0.34 + exp(-r * 2.4) * 0.13) * pow(max(0.0, 1.0 - r), 1.35) * breath;
   } else {
-    float across = exp(-vQ.x * vQ.x * 3.6) * max(0.0, 1.0 - vQ.x * vQ.x);
-    float along = exp(-vQ.y * 1.85) * (1.0 - smoothstep(0.72, 1.0, vQ.y)) * smoothstep(0.0, 0.06, vQ.y);
-    float dust = 0.52 + 0.55 * noise(vec2(vQ.x * 4.0 + float(vId) * 9.0, vQ.y * 2.2 - uTime * 0.08))
-                      + 0.28 * noise(vec2(vQ.x * 12.0, vQ.y * 8.5 - uTime * 0.22));
-    a = across * along * dust * 0.18;
+    float across = pow(exp(-vQ.x * vQ.x * 2.8) * max(0.0, 1.0 - vQ.x * vQ.x), 1.25);
+    float along = smoothstep(0.0, 0.16, vQ.y) * pow(1.0 - smoothstep(0.42, 1.0, vQ.y), 1.45);
+    float dust = 0.54 + 0.52 * noise(vec2(vQ.x * 3.8 + float(vId) * 9.0, vQ.y * 2.2 - uTime * 0.06))
+                      + 0.26 * noise(vec2(vQ.x * 11.0, vQ.y * 8.0 - uTime * 0.16));
+    a = across * along * dust * 0.17 * breath;
   }
   vec3 rgb = tint * a * lvl * uAmount;
   if (max(rgb.r, max(rgb.g, rgb.b)) < 0.002) discard;
@@ -1591,7 +1633,7 @@ uniform sampler2D uBloom;
 uniform sampler2D uStreak;
 uniform vec2 uRes;
 uniform vec3 uHalo, uFlare, uTubeGlow;
-uniform float uTime, uBloomAmt, uStreakAmt, uVintageWarmth, uExposure, uScanlines, uPower;
+uniform float uTime, uBloomAmt, uStreakAmt, uVintageWarmth, uSaturation, uCrtMicro, uExposure, uScanlines, uPower;
 
 vec3 analogTonemap(vec3 hdr) {
   vec3 x = max(hdr, vec3(0.0));
@@ -1622,27 +1664,46 @@ void main() {
   vec3 b = texture(uBloom, vUv).rgb;
   vec3 st = texture(uStreak, vUv).rgb;
 
-  // Authentic vintage vacuum-tube / CRT glass warmth & subtle breathing filament glow (zero strobe)
-  float tubeBreath = 1.0 + 0.012 * uVintageWarmth * sin(uTime * 1.85 + sin(uTime * 0.47));
+  // Authentic vintage vacuum-tube / CRT glass warmth & gentle breathing filament glow (zero strobe)
+  float tubeBreath = 1.0 + 0.012 * uVintageWarmth * sin(uTime * 1.55 + sin(uTime * 0.41));
   vec3 warmHalation = b * mix(vec3(1.0), uHalo, 0.48) * (1.0 + 0.14 * uVintageWarmth);
-  vec3 tubeFloor = uTubeGlow * exp(-r2 * 3.4) * 0.18 * uVintageWarmth;
+  vec3 tubeFloor = uTubeGlow * exp(-r2 * 3.2) * 0.20 * uVintageWarmth;
   vec3 hdr = (s * 1.06 + warmHalation * uBloomAmt + st * uFlare * uStreakAmt + tubeFloor) * uExposure * tubeBreath;
 
   vec3 c = analogTonemap(hdr);
-  // Rich analog shadow toe & warm vintage glass phosphor curve
   c = pow(max(c, vec3(0.0)), vec3(1.04));
+
+  // Filmic luminance-preserving color saturation control
+  float cLuma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = clamp(mix(vec3(cLuma), c, uSaturation), 0.0, 1.0);
+
   if (uVintageWarmth > 0.01) {
-    float mid = smoothstep(0.05, 0.65, dot(c, vec3(0.299, 0.587, 0.114)));
+    float mid = smoothstep(0.05, 0.65, cLuma);
     c = mix(c, c * vec3(1.04, 1.01, 0.94), mid * 0.24 * clamp(uVintageWarmth, 0.0, 1.5));
   }
 
+  // Authentic vintage CRT monitor sub-pixel phosphor triad aperture grille + beam-width scanlines!
+  if (uCrtMicro > 0.005) {
+    float micro = clamp(uCrtMicro, 0.0, 1.8);
+    // Subtle RGB phosphor triad columns (repeating every 3 screen pixels)
+    int sub = int(mod(floor(gl_FragCoord.x), 3.0));
+    vec3 triad = sub == 0 ? vec3(1.12, 0.94, 0.94) : (sub == 1 ? vec3(0.94, 1.12, 0.94) : vec3(0.94, 0.94, 1.12));
+    // Vertical shadow-mask phosphor cell pitch (staggered every alternating column like real CRT dots!)
+    float stagger = mod(floor(gl_FragCoord.x / 3.0), 2.0) * 1.5708;
+    float dotMask = 0.84 + 0.16 * sin(gl_FragCoord.y * 2.0944 + stagger);
+    float beamBloom = mix(1.0, 0.55, smoothstep(0.35, 0.95, cLuma)); // bright phosphor blooms gently across gaps
+    c *= mix(vec3(1.0), triad * dotMask, micro * 0.42 * beamBloom);
+  }
+
   if (uScanlines > 0.001) {
+    // Beam-adaptive horizontal CRT scanlines (bright glyphs swell slightly across scanline troughs)
     float sl = 0.5 + 0.5 * sin(gl_FragCoord.y * 3.14159265 * 0.66);
-    c *= 1.0 - uScanlines * 0.36 * sl;
+    float beamFill = 1.0 - smoothstep(0.28, 0.92, cLuma) * 0.45;
+    c *= 1.0 - uScanlines * 0.38 * sl * beamFill;
   }
 
   // Deep grounded CRT optical glass vignette
-  c *= 1.0 - smoothstep(0.18, 0.66, r2) * (0.62 + 0.10 * clamp(uVintageWarmth, 0.0, 1.5));
+  c *= 1.0 - smoothstep(0.18, 0.66, r2) * (0.60 + 0.10 * clamp(uVintageWarmth, 0.0, 1.5));
 
   float lum = dot(c, vec3(0.299, 0.587, 0.114));
   float n = fract(sin(dot(gl_FragCoord.xy + fract(uTime * 17.0) * 100.0, vec2(12.9898, 78.233))) * 43758.5453);

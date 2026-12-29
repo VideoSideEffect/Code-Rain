@@ -47,7 +47,8 @@ export interface Settings {
   trail: number; // seconds of kinetic amber decay ("pagaisinājums")
   kineticWarmth: number; // multiplier for warm golden-orange kinetic ignition
   relief: number;
-  rainSpeed: number;
+  rainSpeed: number; // wide speed range: 0.08 (ultra-slow readable) .. 3.5 (fast)
+  lineDensity: number; // how many falling vertical code lines are active in 3D space (0.25 .. 1.8)
   airRain: number; // hanging 3D Matrix rain strings suspended throughout the room
   deityParticles: number; // floating 3D vintage-lamp deity-symbol & rune particles
   // lighting, shadows, DoF & atmosphere
@@ -58,6 +59,8 @@ export interface Settings {
   dofFocusOffset: number;
   dofAutoFocus: boolean; // lock focus plane automatically onto active dancers or pull manual focus
   vintageWarmth: number; // analog vacuum-tube filament halation & CRT glass warmth
+  saturation: number; // analog phosphor color saturation (0.2 .. 2.0)
+  crtMicroMask: number; // vintage CRT phosphor triad & sub-pixel monitor texture (0 .. 1.8)
   shadows: number;
   reflections: number;
   geometry: number;
@@ -124,25 +127,28 @@ export const DEFAULT_SETTINGS: Settings = {
   lumaKey: 0.34,
   bgMemory: 45,
   density: 192,
-  trail: 0.92,
-  kineticWarmth: 1.12,
-  relief: 1.15,
-  rainSpeed: 1.0,
-  airRain: 1.05,
-  deityParticles: 1.15,
+  trail: 1.45,
+  kineticWarmth: 1.15,
+  relief: 1.2,
+  rainSpeed: 0.55,
+  lineDensity: 1.0,
+  airRain: 1.08,
+  deityParticles: 1.18,
   lightRays: 1.15,
-  anamorphicFlare: 0.85,
-  shadowSoftness: 1.0,
-  dofStrength: 1.2,
+  anamorphicFlare: 0.88,
+  shadowSoftness: 1.05,
+  dofStrength: 1.25,
   dofFocusOffset: 0.0,
   dofAutoFocus: true,
-  vintageWarmth: 1.05,
-  shadows: 1.1,
-  reflections: 1.1,
+  vintageWarmth: 1.12,
+  saturation: 1.15,
+  crtMicroMask: 0.88,
+  shadows: 1.12,
+  reflections: 1.14,
   geometry: 1.1,
   geoInteraction: 1.0,
-  glow: 1.05,
-  scanlines: 0.14,
+  glow: 1.08,
+  scanlines: 0.24,
   exposure: 1.0,
   drift: 0.32,
   renderScale: 1.0,

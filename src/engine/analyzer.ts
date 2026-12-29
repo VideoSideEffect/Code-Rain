@@ -333,7 +333,7 @@ export class Analyzer {
         h.target = 0;
       }
     }
-    this.hots = this.hots.filter((h) => h.level > 0.01 || h.target > 0);
+    this.hots = this.hots.filter((h) => h.level > 0.004 || h.target > 0);
     for (const p of free) {
       if (this.hots.length >= HOT) break;
       this.hots.push({
@@ -349,16 +349,27 @@ export class Analyzer {
   }
 
   private updateHotUniforms(crop: number[], dt: number) {
-    const move = 1 - Math.exp(-dt / 0.3);
+    const move = 1 - Math.exp(-dt / 0.42);
     this.hotData.fill(0);
     this.hotColor.fill(0);
+    const smoothstep = (e0: number, e1: number, x: number) => {
+      const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    };
     this.hots.forEach((h, i) => {
       h.x += (h.tx - h.x) * move;
       h.y += (h.ty - h.y) * move;
-      h.level += (h.target - h.level) * (1 - Math.exp(-dt / (h.target > h.level ? 0.4 : 0.9)));
+      // Soft incandescent rise (0.65s) + lush lingering filament fade-out (2.4s)
+      const tau = h.target > h.level ? 0.65 : 2.4;
+      h.level += (h.target - h.level) * (1 - Math.exp(-dt / tau));
       const u = (h.x - crop[0]) / crop[2];
       const v = (1 - h.y - crop[1]) / crop[3];
-      const inside = u > -0.15 && u < 1.15 && v > -0.15 && v < 1.25 ? 1 : 0;
+      // Smooth edge feathering so lamps glide softly in/out at frame borders (never snap!)
+      const inside =
+        smoothstep(-0.22, 0.04, u) *
+        smoothstep(1.22, 0.96, u) *
+        smoothstep(-0.22, 0.04, v) *
+        smoothstep(1.28, 0.98, v);
       this.hotData.set([FRAME.x + u * FRAME.w, FRAME.y + v * FRAME.h, -0.4, h.level * inside], i * 4);
       this.hotColor.set(h.color, i * 3);
     });
