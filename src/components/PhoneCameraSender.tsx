@@ -33,6 +33,33 @@ function wrapAngle(a: number) {
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 
+/** Works on BOTH HTTPS and plain HTTP LAN pages (where navigator.clipboard is undefined!). */
+function copyTextReliable(text: string): boolean {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      void navigator.clipboard.writeText(text).catch(() => {});
+      return true;
+    }
+  } catch {
+    /* fallback below */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Converts browser DeviceOrientation (alpha, beta, gamma in degrees) into camera-look
  * Euler angles (yaw, pitch, roll in radians) suitable for holding the phone upright or landscape
@@ -125,7 +152,8 @@ export function PhoneCameraSender() {
   const scanStateRef = useRef<string>("idle");
   scanStateRef.current = telemetry?.scan.state ?? "idle";
 
-  const isSecure = typeof window !== "undefined" && window.isSecureContext;
+  const hasCameraApi = typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
+  const isSecure = typeof window !== "undefined" && (window.isSecureContext || hasCameraApi);
 
   // Listen to live Console SSE telemetry & discover exact HTTPS port
   useEffect(() => {
@@ -257,7 +285,7 @@ export function PhoneCameraSender() {
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error(
-            "Camera API requires HTTPS on mobile browsers. Open this page using the https://<IP>:4443/?camera link shown in the console.",
+            `Chrome bloķē kameru uz parastas HTTP adreses (${window.location.origin}). Seko 1. solim augstāk (15 sek chrome://flags) VAI uzstādi CA sertifikātu un atver https://${window.location.hostname}:${httpsPort}/cam`,
           );
         }
         const cfg = PRESETS[qual];
@@ -672,32 +700,31 @@ export function PhoneCameraSender() {
                 type="button"
                 onClick={() => {
                   const fl = "chrome://flags/#unsafely-treat-insecure-origin-as-secure";
-                  void navigator.clipboard?.writeText(fl).catch(() => {});
+                  copyTextReliable(fl);
                   setCopiedKey("flag");
                   setTimeout(() => setCopiedKey(null), 2000);
                 }}
-                className="flex w-full items-center justify-between gap-2 rounded border border-emerald-400/35 bg-emerald-950/40 px-2.5 py-1.5 text-left text-[10px] font-semibold text-emerald-200"
+                className="flex w-full items-center justify-between gap-2 rounded border border-emerald-400/35 bg-emerald-950/40 px-2.5 py-2 text-left text-[10px] font-semibold text-emerald-200"
               >
-                <span className="truncate">chrome://flags/#unsafely-treat-insecure-origin-as-secure</span>
-                <span className="shrink-0 rounded bg-emerald-500/25 px-1.5 py-0.5 text-[9.5px]">
+                <span className="select-all truncate">chrome://flags/#unsafely-treat-insecure-origin-as-secure</span>
+                <span className="shrink-0 rounded bg-emerald-500/25 px-2 py-0.5 text-[9.5px]">
                   {copiedKey === "flag" ? "Nokopēts ✓" : "Kopēt"}
                 </span>
               </button>
               <p className="text-[10px] text-amber-50/75">
-                b) Ielīmē šo rūtera adresi tajā laukā, ieslēdz <b>Enabled</b> un spied <b>Relaunch</b>:
+                b) Ielīmē šo adresi tajā laukā, pārslēdz uz <b>Enabled</b> un spied <b>Relaunch</b> (pēc tam kamera strādās ar 0 brīdinājumu!):
               </p>
               <button
                 type="button"
                 onClick={() => {
-                  const orig = window.location.origin;
-                  void navigator.clipboard?.writeText(orig).catch(() => {});
+                  copyTextReliable(window.location.origin);
                   setCopiedKey("origin");
                   setTimeout(() => setCopiedKey(null), 2000);
                 }}
-                className="flex w-full items-center justify-between gap-2 rounded border border-amber-300/40 bg-amber-950/40 px-2.5 py-1.5 text-left text-[10.5px] font-semibold text-amber-200"
+                className="flex w-full items-center justify-between gap-2 rounded border border-amber-300/40 bg-amber-950/40 px-2.5 py-2 text-left text-[11px] font-semibold text-amber-200"
               >
-                <span className="truncate">{typeof window !== "undefined" ? window.location.origin : ""}</span>
-                <span className="shrink-0 rounded bg-amber-500/25 px-1.5 py-0.5 text-[9.5px]">
+                <span className="select-all truncate">{typeof window !== "undefined" ? window.location.origin : ""}</span>
+                <span className="shrink-0 rounded bg-amber-500/25 px-2 py-0.5 text-[9.5px]">
                   {copiedKey === "origin" ? "Nokopēts ✓" : "Kopēt"}
                 </span>
               </button>
@@ -838,26 +865,28 @@ export function PhoneCameraSender() {
           </p>
         )}
 
-        <div className="grid grid-cols-2 gap-2">
-          <Button
-            primary={!streaming}
-            active={streaming}
-            className="py-3 text-xs"
-            onClick={() => (streaming ? stopStream() : void startStream(facing, preset))}
-          >
-            {streaming ? "Stop Camera" : "Start Live Camera"}
-          </Button>
-          <Button
-            className="py-3 text-xs"
-            onClick={() => {
-              const next: FacingMode = facing === "environment" ? "user" : "environment";
-              setFacing(next);
-              if (streaming) void startStream(next, preset);
-            }}
-          >
-            Lens: {facing === "environment" ? "Rear (Main)" : "Front"}
-          </Button>
-        </div>
+        {isSecure && (
+          <div className="grid grid-cols-2 gap-2">
+            <Button
+              primary={!streaming}
+              active={streaming}
+              className="py-3 text-xs"
+              onClick={() => (streaming ? stopStream() : void startStream(facing, preset))}
+            >
+              {streaming ? "Stop Camera" : "Start Live Camera"}
+            </Button>
+            <Button
+              className="py-3 text-xs"
+              onClick={() => {
+                const next: FacingMode = facing === "environment" ? "user" : "environment";
+                setFacing(next);
+                if (streaming) void startStream(next, preset);
+              }}
+            >
+              Lens: {facing === "environment" ? "Rear (Main)" : "Front"}
+            </Button>
+          </div>
+        )}
 
         {/* Direct 3D Room Scanning Trigger on Phone */}
         {streaming && (
