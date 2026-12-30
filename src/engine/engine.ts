@@ -2,7 +2,7 @@ import { Analyzer } from "./analyzer";
 import { DemoDancefloor } from "./demoDancefloor";
 import { GEO_SHAPES, buildGeoVolume } from "./geometry";
 import { PROFILES, blendProfiles } from "./profiles";
-import { Renderer } from "./renderer";
+import { Renderer, type CameraFrame, type ScanViewMode } from "./renderer";
 import { RoomScanner, type ScanTelemetry } from "./roomScanner";
 import type { FacingMode, InputMode, RoomOrientation, Settings } from "./settings";
 import { TouchInputCanvas } from "./touchCanvas";
@@ -25,6 +25,35 @@ export interface Telemetry {
   clusters: number;
   autopilotLeft: number;
   scan: ScanTelemetry;
+  scanViewMode: ScanViewMode;
+  orbitActive: boolean;
+}
+
+type Vec3 = [number, number, number];
+
+function cross3(a: Vec3, b: Vec3): Vec3 {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function norm3(a: Vec3): Vec3 {
+  const l = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+}
+
+function rotateAroundAxis(v: Vec3, axis: Vec3, ang: number): Vec3 {
+  const c = Math.cos(ang);
+  const s = Math.sin(ang);
+  const dot = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+  const cr = cross3(axis, v);
+  return [
+    v[0] * c + cr[0] * s + axis[0] * dot * (1 - c),
+    v[1] * c + cr[1] * s + axis[1] * dot * (1 - c),
+    v[2] * c + cr[2] * s + axis[2] * dot * (1 - c),
+  ];
 }
 
 const smooth = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
@@ -46,6 +75,7 @@ export class Engine {
   private phoneFrameReady = false;
   private phoneFetching = false;
   private phoneSeq = 0;
+  private phoneLastRecvMs = 0;
 
   private stream: MediaStream | null = null;
   private fileUrl: string | null = null;
@@ -78,8 +108,17 @@ export class Engine {
   private lowFpsSec = 0;
   private highFpsSec = 0;
 
-  private orbitTarget = { yaw: 0, pitch: 0, dist: 0 };
-  private orbitCurr = { yaw: 0, pitch: 0, dist: 0 };
+  // Pivot-based 3D camera orbit & pan state (orbits around exact clicked 3D world point!)
+  private userCamActive = false;
+  private userCamTarget: Vec3 = [0, 1.25, 16.4];
+  private userCamCurr: Vec3 = [0, 1.25, 16.4];
+  private userLookTarget: Vec3 = [0, -0.25, 0];
+  private userLookCurr: Vec3 = [0, -0.25, 0];
+  private activePivot: Vec3 = [0, -0.25, 0];
+  private pivotDragging = false;
+  private pivotGlow = 0;
+  private lastCamFrame: CameraFrame | null = null;
+  private scanViewMode: ScanViewMode = "camera";
   private gyroOffset = { pitch: 0, roll: 0, yaw: 0 };
 
   private weights: number[];
@@ -123,7 +162,9 @@ export class Engine {
     this.renderer.setGeoVolume(buildGeoVolume(this.weights, 1 + settings.geoInteraction * 0.5));
     this.volW = [...this.weights];
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
 
     this.video.muted = true;
     this.video.playsInline = true;
@@ -151,6 +192,7 @@ export class Engine {
     this.renderer.setMantras(this.settings.mantras, this.settings.useOldLatvian1111);
     this.renderer.setGeoVolume(buildGeoVolume(this.weights, 1 + this.settings.geoInteraction * 0.5));
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.needsReset = true;
     this.last = performance.now();
     this.raf = requestAnimationFrame(this.tick);
@@ -185,17 +227,217 @@ export class Engine {
     this.projectorMode = active;
   }
 
-  orbitBy(dx: number, dy: number) {
-    this.orbitTarget.yaw = Math.max(-0.6, Math.min(0.6, this.orbitTarget.yaw + dx * 0.004));
-    this.orbitTarget.pitch = Math.max(-0.4, Math.min(0.45, this.orbitTarget.pitch + dy * 0.003));
+  setScanViewMode(mode: ScanViewMode) {
+    this.scanViewMode = mode;
+    if (mode === "camera") {
+      this.userCamActive = false;
+      this.pivotDragging = false;
+      this.pivotGlow = 0;
+    } else if (mode === "orbit3d" && !this.userCamActive) {
+      const ori = this.settings.orientation;
+      this.userCamTarget = [0, ori.floorY + 5.6, 15.2];
+      this.userCamCurr = [...this.userCamTarget];
+      this.userLookTarget = [0, ori.floorY + 2.4, -1.5];
+      this.userLookCurr = [...this.userLookTarget];
+      this.activePivot = [...this.userLookTarget];
+      this.userCamActive = true;
+    }
   }
 
-  zoomBy(deltaY: number) {
-    this.orbitTarget.dist = Math.max(-5.5, Math.min(8.5, this.orbitTarget.dist + deltaY * 0.008));
+  /** Raycasts normalized viewport point (nx, ny) into the 3D scene to find the exact world pivot! */
+  private pickPivotAt(nx: number, ny: number): Vec3 {
+    const cf = this.lastCamFrame;
+    if (!cf) return [0, -0.25, 0];
+
+    const ndcX = nx * 2 - 1;
+    const ndcY = 1 - ny * 2;
+    const tanY = Math.tan((cf.fov * Math.PI) / 360);
+    const tanX = tanY * cf.aspect;
+    const dir = norm3([
+      cf.forward[0] + cf.right[0] * (ndcX * tanX) + cf.up[0] * (ndcY * tanY),
+      cf.forward[1] + cf.right[1] * (ndcX * tanX) + cf.up[1] * (ndcY * tanY),
+      cf.forward[2] + cf.right[2] * (ndcX * tanX) + cf.up[2] * (ndcY * tanY),
+    ]);
+
+    // 1. Prefer hitting the real scanned 3D room mesh when available
+    const meshHit = this.scanner.raycastWorldMesh(cf.eye, dir);
+    if (meshHit) return meshHit;
+
+    // 2. Intersect architectural reference planes (floor, dancer focal plane z=0, back wall)
+    const floorY = this.settings.orientation.floorY;
+    const backZ = -this.settings.orientation.roomDepth * 0.56;
+    let bestT = Infinity;
+
+    if (dir[1] < -0.025) {
+      const tf = (floorY - cf.eye[1]) / dir[1];
+      if (tf > 1.8 && tf < 30.0 && tf < bestT) bestT = tf;
+    }
+    if (Math.abs(dir[2]) > 0.04) {
+      const tz0 = (0 - cf.eye[2]) / dir[2];
+      if (tz0 > 1.8 && tz0 < 30.0 && tz0 < bestT) bestT = tz0;
+      const tzb = (backZ - cf.eye[2]) / dir[2];
+      if (tzb > 1.8 && tzb < 30.0 && tzb < bestT) bestT = tzb;
+    }
+
+    const fallbackDist = Math.max(
+      4.0,
+      Math.min(20.0, Math.hypot(cf.target[0] - cf.eye[0], cf.target[1] - cf.eye[1], cf.target[2] - cf.eye[2])),
+    );
+    const t = Number.isFinite(bestT) ? bestT : fallbackDist;
+    return [cf.eye[0] + dir[0] * t, cf.eye[1] + dir[1] * t, cf.eye[2] + dir[2] * t];
+  }
+
+  /** Anchors the orbit pivot to the exact 3D point under the cursor when mouse button is pressed (zero jump!). */
+  beginOrbitAt(nx: number, ny: number) {
+    if (
+      (this.scanner.state === "scanning" || this.scanner.state === "processing") &&
+      this.scanViewMode === "camera"
+    ) {
+      this.scanViewMode = "orbit3d";
+    }
+    const cf = this.lastCamFrame;
+    if (cf && !this.userCamActive) {
+      this.userCamTarget = [...cf.eye];
+      this.userCamCurr = [...cf.eye];
+      const lookDist = Math.hypot(
+        cf.target[0] - cf.eye[0],
+        cf.target[1] - cf.eye[1],
+        cf.target[2] - cf.eye[2],
+      );
+      if (lookDist < 3.0) {
+        // Normalize look distance when transitioning out of 1m AR camera target
+        this.userLookTarget = [
+          cf.eye[0] + cf.forward[0] * 10.0,
+          cf.eye[1] + cf.forward[1] * 10.0,
+          cf.eye[2] + cf.forward[2] * 10.0,
+        ];
+      } else {
+        this.userLookTarget = [...cf.target];
+      }
+      this.userLookCurr = [...this.userLookTarget];
+      this.userCamActive = true;
+    }
+    this.activePivot = this.pickPivotAt(nx, ny);
+    this.pivotDragging = true;
+    this.pivotGlow = 1.0;
+  }
+
+  endOrbit() {
+    this.pivotDragging = false;
+  }
+
+  /** Intuitive turntable orbit around the clicked 3D pivot point (drag right = scene turns right, drag down = tilt down). */
+  orbitBy(dx: number, dy: number) {
+    if (!this.userCamActive) this.beginOrbitAt(0.5, 0.5);
+    const P = this.activePivot;
+    let vCam: Vec3 = [
+      this.userCamTarget[0] - P[0],
+      this.userCamTarget[1] - P[1],
+      this.userCamTarget[2] - P[2],
+    ];
+    let vLook: Vec3 = [
+      this.userLookTarget[0] - P[0],
+      this.userLookTarget[1] - P[1],
+      this.userLookTarget[2] - P[2],
+    ];
+
+    // 1. Horizontal turntable yaw around world Y axis (dragging right -> scene turns right)
+    const dYaw = -dx * 0.0055;
+    const yAxis: Vec3 = [0, 1, 0];
+    vCam = rotateAroundAxis(vCam, yAxis, dYaw);
+    vLook = rotateAroundAxis(vLook, yAxis, dYaw);
+
+    // 2. Vertical pitch around camera's local right axis (dragging down -> camera elevates, top tilts toward viewer)
+    const fwd = norm3([vLook[0] - vCam[0], vLook[1] - vCam[1], vLook[2] - vCam[2]]);
+    const currElev = Math.asin(Math.max(-0.99, Math.min(0.99, -fwd[1])));
+    const nextElev = Math.max(-1.24, Math.min(1.32, currElev + dy * 0.0046));
+    const dPitch = -(nextElev - currElev);
+    const rightAxis = norm3(cross3(fwd, yAxis));
+    vCam = rotateAroundAxis(vCam, rightAxis, dPitch);
+    vLook = rotateAroundAxis(vLook, rightAxis, dPitch);
+
+    this.userCamTarget = [P[0] + vCam[0], P[1] + vCam[1], P[2] + vCam[2]];
+    this.userLookTarget = [P[0] + vLook[0], P[1] + vLook[1], P[2] + vLook[2]];
+    this.pivotGlow = 1.0;
+  }
+
+  /** Smooth screen-plane panning (Right-drag or Shift+Left-drag). */
+  panBy(dx: number, dy: number) {
+    if (!this.userCamActive) this.beginOrbitAt(0.5, 0.5);
+    const cf = this.lastCamFrame;
+    if (!cf) return;
+    const dist = Math.max(
+      2.5,
+      Math.hypot(
+        this.userCamTarget[0] - this.activePivot[0],
+        this.userCamTarget[1] - this.activePivot[1],
+        this.userCamTarget[2] - this.activePivot[2],
+      ),
+    );
+    const scale = dist * 0.0014;
+    const sx = -cf.right[0] * dx * scale + cf.up[0] * dy * scale;
+    const sy = -cf.right[1] * dx * scale + cf.up[1] * dy * scale;
+    const sz = -cf.right[2] * dx * scale + cf.up[2] * dy * scale;
+    this.userCamTarget = [this.userCamTarget[0] + sx, this.userCamTarget[1] + sy, this.userCamTarget[2] + sz];
+    this.userLookTarget = [this.userLookTarget[0] + sx, this.userLookTarget[1] + sy, this.userLookTarget[2] + sz];
+    this.activePivot = [this.activePivot[0] + sx, this.activePivot[1] + sy, this.activePivot[2] + sz];
+    this.pivotGlow = 1.0;
+  }
+
+  /** Smooth dolly zoom toward/away from the point under the cursor. */
+  zoomBy(deltaY: number, nx = 0.5, ny = 0.5) {
+    if (
+      (this.scanner.state === "scanning" || this.scanner.state === "processing") &&
+      this.scanViewMode === "camera"
+    ) {
+      this.scanViewMode = "orbit3d";
+    }
+    const cf = this.lastCamFrame;
+    if (cf && !this.userCamActive) {
+      this.userCamTarget = [...cf.eye];
+      this.userCamCurr = [...cf.eye];
+      const lookDist = Math.hypot(
+        cf.target[0] - cf.eye[0],
+        cf.target[1] - cf.eye[1],
+        cf.target[2] - cf.eye[2],
+      );
+      if (lookDist < 3.0) {
+        // Normalize look distance when transitioning out of 1m AR camera target
+        this.userLookTarget = [
+          cf.eye[0] + cf.forward[0] * 10.0,
+          cf.eye[1] + cf.forward[1] * 10.0,
+          cf.eye[2] + cf.forward[2] * 10.0,
+        ];
+      } else {
+        this.userLookTarget = [...cf.target];
+      }
+      this.userLookCurr = [...this.userLookTarget];
+      this.userCamActive = true;
+    }
+    const P = this.pivotDragging ? this.activePivot : this.pickPivotAt(nx, ny);
+    this.activePivot = P;
+    const vx = this.userCamTarget[0] - P[0];
+    const vy = this.userCamTarget[1] - P[1];
+    const vz = this.userCamTarget[2] - P[2];
+    const curD = Math.hypot(vx, vy, vz) || 1;
+    const factor = Math.exp(Math.max(-180, Math.min(180, deltaY)) * 0.0012);
+    const nextD = Math.max(1.8, Math.min(38.0, curD * factor));
+    const ratio = nextD / curD;
+    this.userCamTarget = [P[0] + vx * ratio, P[1] + vy * ratio, P[2] + vz * ratio];
+    const lx = this.userLookTarget[0] - P[0];
+    const ly = this.userLookTarget[1] - P[1];
+    const lz = this.userLookTarget[2] - P[2];
+    this.userLookTarget = [P[0] + lx * ratio, P[1] + ly * ratio, P[2] + lz * ratio];
+    this.pivotGlow = Math.max(this.pivotGlow, 0.7);
   }
 
   resetOrbit() {
-    this.orbitTarget = { yaw: 0, pitch: 0, dist: 0 };
+    this.userCamActive = false;
+    this.pivotDragging = false;
+    this.pivotGlow = 0;
+    if (this.scanner.state === "scanning") {
+      this.scanViewMode = "camera";
+    }
   }
 
   injectTouch(id: number, nx: number, ny: number, down: boolean) {
@@ -247,17 +489,36 @@ export class Engine {
   }
 
   startRoomScan(durationSec: number) {
-    this.scanner.startScan(durationSec);
+    this.scanner.startScan(durationSec, this.settings.orientation);
+    this.scanViewMode = "camera";
+    this.userCamActive = false;
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
     this.status = `Telpas 3D skenēšana (${durationSec}s)…`;
+  }
+
+  /** Stops scanning and immediately activates the scanned 3D geometry in the live Matrix 3D projection! */
+  finishRoomScanLive() {
+    const rec = this.scanner.finishAndActivateLive(this.settings.orientation);
+    this.userCamActive = false;
+    this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
+    this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
+    this.needsReset = true;
+    this.onOrientationCalibrated?.(rec);
+    this.status = "3D telpa noskenēta — Matrix kods projicējas uz sienām!";
   }
 
   /** Stops scanning early (or automatically) and begins visible 3D room processing. */
   finishRoomScan() {
     this.scanner.beginProcessing();
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
     this.status = "Apstrādā noskenēto 3D telpu…";
   }
 
@@ -275,7 +536,9 @@ export class Engine {
   confirmRoomAlignment() {
     this.scanner.confirmAlignmentAndGoLive(this.settings.orientation);
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
     this.needsReset = true;
     this.onOrientationCalibrated?.({ showGuide: false });
     this.status = "Kamera saskaņota ar vidi — tiešraide aktīva";
@@ -290,6 +553,8 @@ export class Engine {
 
   cancelRoomScan() {
     this.scanner.cancelScan();
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
+    this.scanner.scanMeshDirty = false;
     this.onOrientationCalibrated?.({ showGuide: false });
     this.status = "Skenēšana apturēta";
   }
@@ -297,7 +562,9 @@ export class Engine {
   resetRoomMap() {
     this.scanner.initDefaultSyntheticRoom();
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
     this.status = "Atjaunota pamata telpas karte";
   }
 
@@ -309,7 +576,9 @@ export class Engine {
     const ori = this.scanner.importJSON(raw);
     if (!ori) return false;
     this.renderer.uploadRoomMap(this.scanner.mapRGBA);
+    this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
     this.scanner.dirty = false;
+    this.scanner.scanMeshDirty = false;
     this.onOrientationCalibrated?.(ori);
     this.status = "3D telpas karte ielādēta";
     return true;
@@ -368,9 +637,15 @@ export class Engine {
     this.fetchPhoneFrame(this.phoneSeq + 1);
   }
 
-  notifyPhoneFrame(seq: number) {
+  notifyPhoneFrame(seq: number, pose?: { hasPose?: boolean; yaw?: number; pitch?: number; roll?: number }) {
+    if (pose?.hasPose) {
+      this.scanner.setExternalPose(pose.yaw ?? 0, pose.pitch ?? 0, pose.roll ?? 0);
+    }
+    // Auto-switch from Demo to Phone Wi-Fi the moment a phone starts streaming!
+    if (this.source === "demo") {
+      this.connectPhoneStream();
+    }
     if (this.source !== "phone") {
-      // Auto-accept incoming phone frames if already in phone mode, otherwise ignore until selected
       return;
     }
     this.fetchPhoneFrame(seq);
@@ -385,6 +660,7 @@ export class Engine {
       this.phoneCtx.drawImage(this.phoneImg, 0, 0);
       this.phoneFrameReady = true;
       this.phoneSeq = seq;
+      this.phoneLastRecvMs = performance.now();
       this.status = "Telefona kamera tiešraidē";
       this.phoneFetching = false;
     };
@@ -530,6 +806,25 @@ export class Engine {
     }
   }
 
+  async connectIPhoneDirect() {
+    this.wantObs = false;
+    this.error = "";
+    this.status = "Meklē iPhone / USB kameru…";
+    try {
+      const devices = await this.unlockAllCameras();
+      const iphone =
+        devices.find((d) => /iphone|continuity|ipad|camo|epoccam|iriun|droidcam/i.test(d.label)) ??
+        devices.find((d) => !/facetime|built-in|integrated/i.test(d.label)) ??
+        devices[0];
+      if (!iphone) {
+        throw new Error("Kamera netika atrasta. Pārbaudi USB/Continuity savienojumu vai noskenē Wi-Fi QR kodu.");
+      }
+      await this.connectCamera(iphone.deviceId);
+    } catch (e) {
+      this.error = this.explain(e);
+    }
+  }
+
   async connectOBS() {
     this.wantObs = true;
     this.error = "";
@@ -564,6 +859,7 @@ export class Engine {
     this.frameClock += dt;
     let fresh = false;
 
+    let demoSweep: { yawDeg: number; pitchDeg: number } | null = null;
     if (this.source === "demo") {
       if (this.needsReset) {
         this.demo.draw(this.time, false, true);
@@ -575,10 +871,11 @@ export class Engine {
         const sweep =
           this.scanner.state === "scanning"
             ? {
-                yaw: 22 * Math.sin(this.scanner.elapsedSec * 0.55),
-                pitch: 6 * Math.sin(this.scanner.elapsedSec * 0.37 + 0.8),
+                yaw: 28 * Math.sin(this.scanner.elapsedSec * 0.42),
+                pitch: 8 * Math.sin(this.scanner.elapsedSec * 0.28 + 0.6),
               }
             : null;
+        if (sweep) demoSweep = { yawDeg: sweep.yaw, pitchDeg: -sweep.pitch };
         this.demo.draw(this.time, s.demoStrobe, false, sweep);
         fresh = true;
       }
@@ -597,6 +894,10 @@ export class Engine {
       if (this.phoneFrameReady) {
         this.phoneFrameReady = false;
         fresh = true;
+      } else if (!this.phoneFetching && performance.now() - this.phoneLastRecvMs > 320) {
+        // Resilient Wi-Fi fallback poll in case an SSE notification was dropped
+        this.phoneLastRecvMs = performance.now();
+        this.fetchPhoneFrame(this.phoneSeq + 1);
       }
     } else if (this.video.currentTime !== this.lastVideoTime) {
       this.lastVideoTime = this.video.currentTime;
@@ -608,10 +909,14 @@ export class Engine {
       this.sinceFrame = 0;
       const src = this.sourceElement();
       if (src && this.scanner.state === "scanning") {
-        const res = this.scanner.ingestFrame(src.el, s.mirror, frameDt);
+        const res = this.scanner.ingestFrame(src.el, s.mirror, frameDt, s.orientation, demoSweep);
         if (this.scanner.dirty) {
           this.renderer.uploadRoomMap(this.scanner.mapRGBA);
           this.scanner.dirty = false;
+        }
+        if (this.scanner.scanMeshDirty) {
+          this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
+          this.scanner.scanMeshDirty = false;
         }
         if (res.autoProcess) {
           this.status = "Apstrādā noskenēto 3D telpu…";
@@ -682,6 +987,10 @@ export class Engine {
         this.renderer.uploadRoomMap(this.scanner.mapRGBA);
         this.scanner.dirty = false;
       }
+      if (this.scanner.scanMeshDirty) {
+        this.renderer.uploadScanMesh(this.scanner.scanPosRGBA, this.scanner.scanMetaRGBA);
+        this.scanner.scanMeshDirty = false;
+      }
       if (proc.enteredAlign) {
         this.status = "Telpa apstrādāta — pieskaņo kameras pozīciju videi";
         if (proc.recommendedOrientation) {
@@ -689,12 +998,21 @@ export class Engine {
         }
       }
     }
-    this.crop = this.analyzer.update(dt, s);
+    const isScanOrAlign =
+      this.scanner.state === "scanning" ||
+      this.scanner.state === "processing" ||
+      this.scanner.state === "aligning";
+    this.crop = isScanOrAlign ? [0, 0, 1, 1] : this.analyzer.update(dt, s);
 
-    const ok = 1 - Math.exp(-dt * 4.5);
-    this.orbitCurr.yaw += (this.orbitTarget.yaw - this.orbitCurr.yaw) * ok;
-    this.orbitCurr.pitch += (this.orbitTarget.pitch - this.orbitCurr.pitch) * ok;
-    this.orbitCurr.dist += (this.orbitTarget.dist - this.orbitCurr.dist) * ok;
+    // Smoothly damp user pivot-orbit camera and fade pivot marker after drag release
+    const camEase = 1 - Math.exp(-dt * 12.0);
+    for (let k = 0; k < 3; k++) {
+      this.userCamCurr[k] += (this.userCamTarget[k] - this.userCamCurr[k]) * camEase;
+      this.userLookCurr[k] += (this.userLookTarget[k] - this.userLookCurr[k]) * camEase;
+    }
+    if (!this.pivotDragging && this.pivotGlow > 0) {
+      this.pivotGlow = Math.max(0, this.pivotGlow - dt * 2.2);
+    }
 
     if (s.autopilot) {
       this.autoClock += wall;
@@ -738,12 +1056,12 @@ export class Engine {
       !this.projectorMode &&
       (scanInfo.state === "scanning" || scanInfo.state === "processing" || scanInfo.state === "aligning");
     const underlayOpacity =
-      !this.projectorMode && (scanInfo.state === "aligning" || scanInfo.state === "scanning")
-        ? s.orientation.alignUnderlay * (scanInfo.state === "scanning" ? 0.55 : 1.0)
+      !this.projectorMode && scanInfo.state === "aligning"
+        ? s.orientation.alignUnderlay
         : 0;
 
     this.renderer.simulate(dt, this.crop, s.trail, this.analyzer.hotData);
-    this.renderer.render({
+    this.lastCamFrame = this.renderer.render({
       p,
       weights: this.weights,
       time: this.time,
@@ -775,9 +1093,18 @@ export class Engine {
       scanlines: s.scanlines,
       exposure: s.exposure,
       drift: s.drift,
-      orbitYaw: this.orbitCurr.yaw,
-      orbitPitch: this.orbitCurr.pitch,
-      orbitDist: this.orbitCurr.dist,
+      cameraOverride: this.userCamActive
+        ? {
+            eye: [...this.userCamCurr] as Vec3,
+            target: [...this.userLookCurr] as Vec3,
+            roll: effectiveOrientation.camRoll,
+            fov: effectiveOrientation.camFov,
+          }
+        : null,
+      pivotMarker:
+        !this.projectorMode && this.pivotGlow > 0.01
+          ? { pos: [...this.activePivot] as Vec3, alpha: this.pivotGlow }
+          : null,
       orientation: effectiveOrientation,
       roomMapOn:
         s.roomMapEnabled &&
@@ -791,6 +1118,8 @@ export class Engine {
       scanActive: scanInfo.state === "scanning" || scanInfo.state === "processing",
       scanSweep: this.scanner.sweepPhase,
       scanInfo,
+      scanPose: this.scanner.getLivePose(),
+      scanViewMode: this.scanViewMode,
       fittedRoom: this.scanner.fitted,
       showGuide: s.orientation.showGuide && !this.projectorMode,
       allowScanVisuals: !this.projectorMode && (isScanVis || s.orientation.showGuide),
@@ -823,6 +1152,8 @@ export class Engine {
       clusters: a.clusters.length,
       autopilotLeft: Math.max(0, this.settings.autopilotSec - this.autoClock),
       scan: this.scanner.getTelemetry(),
+      scanViewMode: this.scanViewMode,
+      orbitActive: this.userCamActive,
     };
   }
 

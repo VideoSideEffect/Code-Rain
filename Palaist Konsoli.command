@@ -1,12 +1,12 @@
 #!/bin/zsh
-# Dubultklikšķis Finderī, lai palaistu VAKUUMS 3D Koda Projekcijas Konsoli un atvērtu pārlūkā!
+# Dubultklikšķis Finderī, lai palaistu CODE RAIN 3D Koda Projekcijas Konsoli un atvērtu pārlūkā!
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 PORT=4173
 echo ""
 echo "========================================================="
-echo "  VAKUUMS // 3D Koda Projekcijas Konsole"
+echo "  CODE RAIN // 3D Koda Projekcijas Konsole"
 echo "========================================================="
 echo ""
 

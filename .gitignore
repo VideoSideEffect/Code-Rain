@@ -8,6 +8,7 @@ dist/
 # Local reference archive & OS artifacts
 iedvesma no Arena/
 1111_vecas_drukas_novelejumi.txt
+*.zip
 .DS_Store
 *.log
 .env

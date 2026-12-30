@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Meter, Section, Slider, Toggle } from "./components/controls";
 import { PhoneCameraSender } from "./components/PhoneCameraSender";
+import { QrCode } from "./components/QrCode";
 import { RemoteControl } from "./components/RemoteControl";
 import { Engine, type Telemetry } from "./engine/engine";
 import { PROFILES } from "./engine/profiles";
@@ -33,8 +34,9 @@ interface LanInfo {
 export default function App() {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
-    if (params.has("camera")) return <PhoneCameraSender />;
-    if (params.has("remote")) return <RemoteControl />;
+    const path = window.location.pathname;
+    if (path === "/cam" || params.has("camera")) return <PhoneCameraSender />;
+    if (path === "/r" || params.has("remote")) return <RemoteControl />;
   }
   return <ProjectorConsole />;
 }
@@ -55,7 +57,12 @@ function ProjectorConsole() {
   const fileInput = useRef<HTMLInputElement>(null);
   const mapInput = useRef<HTMLInputElement>(null);
   const engine = useRef<Engine | null>(null);
-  const drag = useRef({ active: false, x: 0, y: 0 });
+  const drag = useRef<{ active: boolean; mode: "orbit" | "pan"; x: number; y: number }>({
+    active: false,
+    mode: "orbit",
+    x: 0,
+    y: 0,
+  });
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const suppressSync = useRef(false);
@@ -169,7 +176,7 @@ function ProjectorConsole() {
           else if (data.action === "usePhoneStream") engine.current?.connectPhoneStream();
           else if (data.action === "useTouchMode") engine.current?.useTouchMode();
           else if (data.action === "startScan") engine.current?.startRoomScan(data.durationSec || 120);
-          else if (data.action === "finishScan") engine.current?.finishRoomScan();
+          else if (data.action === "finishScan") engine.current?.finishRoomScanLive();
           else if (data.action === "confirmAlignment") engine.current?.confirmRoomAlignment();
           else if (data.action === "openAlignment") engine.current?.openRoomAlignment();
         } catch {
@@ -191,8 +198,14 @@ function ProjectorConsole() {
       });
       es.addEventListener("phone-frame", (ev) => {
         try {
-          const { seq } = JSON.parse((ev as MessageEvent).data) as { seq: number };
-          engine.current?.notifyPhoneFrame(seq);
+          const data = JSON.parse((ev as MessageEvent).data) as {
+            seq: number;
+            hasPose?: boolean;
+            yaw?: number;
+            pitch?: number;
+            roll?: number;
+          };
+          engine.current?.notifyPhoneFrame(data.seq, data);
         } catch {
           /* ignore */
         }
@@ -316,21 +329,27 @@ function ProjectorConsole() {
       else if (k === "d") engine.current?.useDemo();
       else if (k === "b") engine.current?.captureBackground();
       else if (k === "s") engine.current?.toggleRoomScan(settingsRef.current.scanDurationSec);
+      else if (k === "r") engine.current?.resetOrbit();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [set, toggleProjector, exitProjector, connectOBS]);
 
-  // Stage pointer handler: Touch Performance in Touch Mode, smooth 3D camera orbit otherwise
+  // Stage pointer handler: Touch Performance in Touch Mode, intuitive pivot-based 3D orbit/pan otherwise
   const isTouchMode = telemetry?.source === "touch";
   const onPointerDown = (e: React.PointerEvent) => {
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const r = el.getBoundingClientRect();
+    const nx = (e.clientX - r.left) / Math.max(1, r.width);
+    const ny = (e.clientY - r.top) / Math.max(1, r.height);
     if (isTouchMode) {
-      const r = e.currentTarget.getBoundingClientRect();
-      engine.current?.injectTouch(e.pointerId, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, true);
+      engine.current?.injectTouch(e.pointerId, nx, ny, true);
       return;
     }
-    drag.current = { active: true, x: e.clientX, y: e.clientY };
+    const isPan = e.button === 2 || (e.button === 0 && e.shiftKey);
+    drag.current = { active: true, mode: isPan ? "pan" : "orbit", x: e.clientX, y: e.clientY };
+    engine.current?.beginOrbitAt(nx, ny);
   };
   const onPointerMove = (e: React.PointerEvent) => {
     if (isTouchMode) {
@@ -341,7 +360,13 @@ function ProjectorConsole() {
       return;
     }
     if (!drag.current.active) return;
-    engine.current?.orbitBy(e.clientX - drag.current.x, e.clientY - drag.current.y);
+    const dx = e.clientX - drag.current.x;
+    const dy = e.clientY - drag.current.y;
+    if (drag.current.mode === "pan") {
+      engine.current?.panBy(dx, dy);
+    } else {
+      engine.current?.orbitBy(dx, dy);
+    }
     drag.current.x = e.clientX;
     drag.current.y = e.clientY;
   };
@@ -351,9 +376,14 @@ function ProjectorConsole() {
       return;
     }
     drag.current.active = false;
+    engine.current?.endOrbit();
   };
   const onWheel = (e: React.WheelEvent) => {
-    if (!isTouchMode) engine.current?.zoomBy(e.deltaY);
+    if (isTouchMode) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const nx = (e.clientX - r.left) / Math.max(1, r.width);
+    const ny = (e.clientY - r.top) / Math.max(1, r.height);
+    engine.current?.zoomBy(e.deltaY, nx, ny);
   };
 
   const exportMapFile = () => {
@@ -363,7 +393,7 @@ function ProjectorConsole() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `vakuums-room-map-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `code-rain-room-map-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -394,6 +424,7 @@ function ProjectorConsole() {
           !showPanel && idle && "cursor-none",
         )}
         onDoubleClick={() => (projector ? exitProjector() : enterProjector())}
+        onContextMenu={(e) => e.preventDefault()}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
@@ -449,7 +480,7 @@ function ProjectorConsole() {
               </span>
             </div>
 
-            {/* Stage 1: Live Scanning — shows how much of the room & each wall has been scanned */}
+            {/* Stage 1: Clear Step-by-Step Guided Polycam Scanning */}
             {scan.state === "scanning" && (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -458,68 +489,77 @@ function ProjectorConsole() {
                     {str.scanCoverage}: {pct(scan.coverage)}
                   </span>
                   <span className="tabular-nums text-[10px] text-amber-100/70">
-                    {fmtTime(scan.durationSec - scan.elapsedSec)} · {Math.round(scan.yawDeg)}°/{Math.round(scan.pitchDeg)}°
+                    {scan.trianglesCount.toLocaleString()} tri · {fmtTime(scan.durationSec - scan.elapsedSec)}
                   </span>
                 </div>
 
-                {/* Live Motion-Parallax Point Cloud & Unified Mesh counters */}
-                <div className="grid grid-cols-2 gap-1.5 rounded border border-emerald-400/20 bg-black/45 px-2 py-1.5 text-[9.5px]">
-                  <div>
-                    <span className="block text-amber-50/45">{str.scanPointsLabel}</span>
-                    <span className="font-semibold tabular-nums text-emerald-300">
-                      {scan.pointsCount.toLocaleString()} pts
-                    </span>
-                  </div>
-                  <div>
-                    <span className="block text-amber-50/45">{str.scanMeshLabel}</span>
-                    <span className="font-semibold tabular-nums text-amber-300">
-                      {scan.trianglesCount.toLocaleString()} tri
-                    </span>
-                  </div>
-                  <div className="col-span-2 flex items-center justify-between border-t border-white/10 pt-1 text-[9px]">
-                    <span className={scan.motionParallaxActive ? "text-amber-300" : "text-emerald-300/75"}>
-                      ● {scan.motionParallaxActive ? str.scanMotionBadge : str.scanStaticBadge}
-                    </span>
-                    <span className="text-amber-50/55">
-                      {scan.planesCount} {str.scanPlanes} · {scan.pillarsCount} {str.scanPillars}
-                    </span>
-                  </div>
+                {/* Polycam AR Camera vs 3D Model View Switcher */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Button
+                    active={(t?.scanViewMode ?? "camera") === "camera"}
+                    className="!py-1.5 text-[10px]"
+                    onClick={() => engine.current?.setScanViewMode("camera")}
+                  >
+                    {str.scanViewCam}
+                  </Button>
+                  <Button
+                    active={t?.scanViewMode === "orbit3d"}
+                    className="!py-1.5 text-[10px]"
+                    onClick={() => engine.current?.setScanViewMode("orbit3d")}
+                  >
+                    {str.scanView3d}
+                  </Button>
                 </div>
 
-                {/* 5-Sector Room Sweep Radar */}
-                <div className="space-y-1">
-                  <span className="block text-[9.5px] text-amber-50/55">{str.scanSectorsLabel}</span>
-                  <div className="grid grid-cols-5 gap-1">
-                    {scan.sectors.map((val, idx) => (
-                      <div key={idx} className="space-y-1 text-center">
-                        <div className="h-2 overflow-hidden rounded-full bg-white/10">
-                          <div
-                            className="h-full rounded-full transition-all duration-150"
-                            style={{
-                              width: `${Math.round(val * 100)}%`,
-                              background: val > 0.65 ? "#f5b352" : "#34d399",
-                            }}
-                          />
-                        </div>
-                        <span className="block text-[8.5px] text-amber-50/45">
-                          {["L2", "L1", "C", "R1", "R2"][idx]}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                {/* Simple 4-Zone Visual Checklist (shows clearly what IS scanned vs what still needs scanning) */}
+                <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                  {(
+                    [
+                      ["center", settings.lang === "lv" ? "1. Centrs" : "1. Center", scan.guideChecks.center],
+                      ["left", settings.lang === "lv" ? "2. Kreisā siena" : "2. Left wall", scan.guideChecks.left],
+                      ["right", settings.lang === "lv" ? "3. Labā siena" : "3. Right wall", scan.guideChecks.right],
+                      ["floor", settings.lang === "lv" ? "4. Grīda" : "4. Floor", scan.guideChecks.floor],
+                    ] as const
+                  ).map(([key, lbl, done]) => (
+                    <div
+                      key={key}
+                      className={cn(
+                        "flex items-center justify-between rounded border px-2 py-1.5",
+                        done
+                          ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                          : scan.guideStep === key
+                            ? "border-amber-400/70 bg-amber-500/15 text-amber-100"
+                            : "border-white/10 bg-black/35 text-amber-50/45",
+                      )}
+                    >
+                      <span>{lbl}</span>
+                      <span className="font-bold">{done ? "✓" : scan.guideStep === key ? "●" : "○"}</span>
+                    </div>
+                  ))}
                 </div>
 
-                {/* Per-surface architectural wall formation bars */}
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                  <Meter label={str.scanFloor} value={scan.floorPct} text={pct(scan.floorPct)} />
-                  <Meter label={str.scanBackWall} value={scan.backWallPct} text={pct(scan.backWallPct)} />
-                  <Meter label={str.scanSideWalls} value={scan.sideWallsPct} text={pct(scan.sideWallsPct)} />
-                  <Meter label={str.scanCeiling} value={scan.ceilingPct} text={pct(scan.ceilingPct)} />
+                {/* Visual color key so user immediately knows what's scanned vs unscanned */}
+                <div className="flex items-center justify-between rounded bg-black/45 px-2 py-1.5 text-[9.5px] text-amber-50/75">
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" />
+                    {settings.lang === "lv" ? "3D siets = noskenēts" : "3D mesh = scanned"}
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block h-2 w-2 rounded-sm border border-white/40 bg-black" />
+                    {settings.lang === "lv" ? "Tukšs = jānoskenē" : "Blank = unscanned"}
+                  </span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-1.5 pt-1">
-                  <Button primary className="col-span-2 !py-2" onClick={() => engine.current?.finishRoomScan()}>
-                    {str.scanFinishNow}
+                <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                  <Button
+                    primary
+                    className={cn(
+                      "col-span-2 !py-2",
+                      scan.guideStep === "done" && "!border-emerald-400 !bg-emerald-500/25 !text-emerald-100",
+                    )}
+                    onClick={() => engine.current?.finishRoomScanLive()}
+                  >
+                    {settings.lang === "lv" ? "✓ Pabeigt → Matrix 3D" : "✓ Finish → Matrix 3D"}
                   </Button>
                   <Button className="!py-2" onClick={() => engine.current?.cancelRoomScan()}>
                     {str.scanCancel}
@@ -630,10 +670,45 @@ function ProjectorConsole() {
             )}
           </div>
         )}
+        {/* Big Clear Bottom-Center Live Directional Coach Banner while Scanning */}
+        {!projector && scan && scan.state === "scanning" && (
+          <div className="pointer-events-none absolute bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-full border border-amber-300/50 bg-[#070a09]/90 px-5 py-2.5 shadow-[0_8px_32px_rgba(0,0,0,0.85)] backdrop-blur-md">
+            <span
+              className={cn(
+                "grid h-8 w-8 shrink-0 place-items-center rounded-full text-base font-bold",
+                scan.guideStep === "done"
+                  ? "bg-emerald-500/25 text-emerald-300"
+                  : "animate-pulse bg-amber-500/25 text-amber-200",
+              )}
+            >
+              {scan.guideStep === "left"
+                ? "←"
+                : scan.guideStep === "right"
+                  ? "→"
+                  : scan.guideStep === "floor"
+                    ? "↓"
+                    : scan.guideStep === "done"
+                      ? "✓"
+                      : "◎"}
+            </span>
+            <span className="whitespace-nowrap text-xs font-semibold text-amber-50">
+              {settings.lang === "lv" ? scan.guidePromptLv : scan.guidePromptEn}
+            </span>
+          </div>
+        )}
         {!projector && isTouchMode && showPanel && (
           <div className="pointer-events-none absolute bottom-3 left-4 rounded border border-emerald-400/30 bg-black/70 px-3 py-1.5 text-[10px] text-emerald-200/85">
             {str.touchStageHint}
           </div>
+        )}
+        {!projector && t?.orbitActive && (
+          <Button
+            onClick={() => engine.current?.resetOrbit()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute bottom-3 right-3 z-20 border-amber-300/35 bg-black/75 text-[10px] backdrop-blur-sm"
+          >
+            {str.orbitResetHint}
+          </Button>
         )}
         {!panel && !projector && !idle && (
           <Button onClick={() => setPanel(true)} className="absolute right-3 top-3 bg-black/75">
@@ -650,7 +725,7 @@ function ProjectorConsole() {
               <div className="flex items-center gap-2.5">
                 <span className="mt-0.5 h-3 w-3 rounded-full bg-gradient-to-br from-emerald-400 to-amber-400 shadow-[0_0_10px_rgba(52,211,153,0.65)]" />
                 <div>
-                  <h1 className="text-[15px] font-bold tracking-wider text-amber-100">VAKUUMS</h1>
+                  <h1 className="text-[15px] font-bold tracking-wider text-amber-100">CODE RAIN</h1>
                   <p className="text-[10px] text-amber-50/45">{str.subtitle}</p>
                 </div>
               </div>
@@ -825,9 +900,19 @@ function ProjectorConsole() {
                 </Button>
               </div>
 
-              {/* Contextual inline quick-guide when Phone Wi-Fi camera input is selected */}
+              {/* Instant 1-Click Direct iPhone (USB / Mac Continuity Camera — zero URL, zero Wi-Fi latency!) */}
+              <Button
+                primary
+                className="w-full"
+                onClick={() => void engine.current?.connectIPhoneDirect().then(refreshDevices)}
+              >
+                {str.connectIphoneDirect}
+              </Button>
+              <p className="text-[9.5px] leading-snug text-amber-50/45">{str.connectIphoneHint}</p>
+
+              {/* Contextual inline QR code pairing when Phone Wi-Fi camera input is selected */}
               {t?.source === "phone" && (
-                <div className="space-y-2 rounded-lg border border-amber-400/35 bg-amber-950/20 p-2.5 text-[10px] leading-relaxed text-amber-50/80">
+                <div className="space-y-2.5 rounded-lg border border-amber-400/35 bg-amber-950/20 p-3 text-[10px] leading-relaxed text-amber-50/80">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-amber-200">{str.phoneGuideTitle}</span>
                     <span
@@ -841,35 +926,42 @@ function ProjectorConsole() {
                       {(lanInfo?.phoneFrames ?? 0) > 0 ? str.phoneGuideLive : str.phoneGuideWaiting}
                     </span>
                   </div>
-                  <p className="text-amber-50/65">{str.phoneGuideStep1}</p>
+                  <p className="text-amber-50/70">{str.phoneGuideStep1}</p>
                   {lanInfo ? (
-                    <div className="space-y-1.5">
-                      <p className="text-amber-50/65">{str.phoneGuideStep2}</p>
-                      {(lanInfo.ips.length ? lanInfo.ips : ["localhost"]).map((ip) => {
+                    <div className="space-y-2">
+                      {!lanInfo.httpsPort && (
+                        <p className="rounded border border-amber-400/40 bg-amber-500/15 p-2 text-[9.5px] text-amber-200">
+                          {str.phoneGuideNoHttps}
+                        </p>
+                      )}
+                      {(lanInfo.ips.length ? lanInfo.ips : ["localhost"]).slice(0, 1).map((ip) => {
                         const camUrl = lanInfo.httpsPort
-                          ? `https://${ip}:${lanInfo.httpsPort}/?camera`
-                          : `http://${ip}:${lanInfo.port}/?camera`;
+                          ? `https://${ip}:${lanInfo.httpsPort}/cam`
+                          : `http://${ip}:${lanInfo.port}/cam`;
                         return (
-                          <div
-                            key={ip}
-                            className="flex items-center justify-between gap-1.5 rounded border border-amber-300/40 bg-black/70 px-2 py-1.5 font-semibold text-amber-200"
-                          >
-                            <span className="select-all truncate">{camUrl}</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void navigator.clipboard?.writeText(camUrl).catch(() => {});
-                                setCopiedUrl(camUrl);
-                                setTimeout(() => setCopiedUrl((u) => (u === camUrl ? null : u)), 1800);
-                              }}
-                              className="shrink-0 rounded border border-amber-300/35 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-100 hover:bg-amber-500/30"
-                            >
-                              {copiedUrl === camUrl ? str.copiedBtn : str.copyBtn}
-                            </button>
+                          <div key={ip} className="space-y-2">
+                            <div className="flex justify-center py-1">
+                              <QrCode value={camUrl} size={156} label={camUrl.replace(/^https?:\/\//, "")} />
+                            </div>
+                            <p className="text-amber-50/60">{str.phoneGuideStep2}</p>
+                            <div className="flex items-center justify-between gap-1.5 rounded border border-amber-300/40 bg-black/70 px-2 py-1.5 font-semibold text-amber-200">
+                              <span className="select-all truncate">{camUrl}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(camUrl).catch(() => {});
+                                  setCopiedUrl(camUrl);
+                                  setTimeout(() => setCopiedUrl((u) => (u === camUrl ? null : u)), 1800);
+                                }}
+                                className="shrink-0 rounded border border-amber-300/35 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] text-amber-100 hover:bg-amber-500/30"
+                              >
+                                {copiedUrl === camUrl ? str.copiedBtn : str.copyBtn}
+                              </button>
+                            </div>
                           </div>
                         );
                       })}
-                      <p className="text-amber-50/65">{str.phoneGuideStep3}</p>
+                      <p className="text-amber-50/60">{str.phoneGuideStep3}</p>
                     </div>
                   ) : (
                     <p className="text-amber-300/80">{str.phoneGuideOffline}</p>
@@ -965,7 +1057,7 @@ function ProjectorConsole() {
                   <Button
                     primary
                     className="w-full !py-2.5"
-                    onClick={() => engine.current?.finishRoomScan()}
+                    onClick={() => engine.current?.finishRoomScanLive()}
                   >
                     {str.scanToggleStop}
                   </Button>
@@ -1450,12 +1542,15 @@ function ProjectorConsole() {
               {lanInfo ? (
                 <div className="space-y-2">
                   {(lanInfo.ips.length ? lanInfo.ips : ["localhost"]).map((ip) => {
-                    const remoteUrl = `http://${ip}:${lanInfo.port}/?remote`;
+                    const remoteUrl = `http://${ip}:${lanInfo.port}/r`;
                     const camUrl = lanInfo.httpsPort
-                      ? `https://${ip}:${lanInfo.httpsPort}/?camera`
-                      : `http://${ip}:${lanInfo.port}/?camera`;
+                      ? `https://${ip}:${lanInfo.httpsPort}/cam`
+                      : `http://${ip}:${lanInfo.port}/cam`;
                     return (
-                      <div key={ip} className="space-y-1.5">
+                      <div key={ip} className="space-y-2">
+                        <div className="flex justify-center py-1">
+                          <QrCode value={camUrl} size={140} label="📷 Camera QR" />
+                        </div>
                         <div className="flex items-center justify-between gap-2 rounded border border-amber-400/35 bg-amber-950/25 px-2.5 py-2 text-[10.5px] text-amber-200">
                           <span className="truncate" title={camUrl}>
                             📷 {camUrl}

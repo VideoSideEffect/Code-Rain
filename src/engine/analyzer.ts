@@ -247,7 +247,7 @@ export class Analyzer {
       return; // Calm moment: hold composition steadily
     }
     const t = this.target;
-    if (!s.operatorOn || Math.hypot(next.x - t.x, next.y - t.y) > 0.055 || Math.abs(next.w - t.w) > 0.08) {
+    if (!s.operatorOn || Math.hypot(next.x - t.x, next.y - t.y) > 0.085 || Math.abs(next.w - t.w) > 0.12) {
       this.target = next;
     }
   }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency offline LAN HTTP + HTTPS server for VAKUUMS 3D Projection Console.
+ * Zero-dependency offline LAN HTTP + HTTPS server for CODE RAIN 3D Projection Console.
  * - HTTP  (port 4173): Projector console on localhost + fast LAN remote/touch sync.
  * - HTTPS (port 4443): Auto-generated offline self-signed TLS certificate so ANY
  *   iPhone or Android phone on the same Wi-Fi can stream its live camera directly
@@ -69,7 +69,7 @@ function ensureLanTlsCert(ips) {
           "x509_extensions=v3_req",
           "prompt=no",
           "[dn]",
-          "CN=VAKUUMS Local Projection LAN",
+          "CN=CODE RAIN Local Projection LAN",
           "[v3_req]",
           `subjectAltName=${sanEntries}`,
         ].join("\n"),
@@ -117,9 +117,24 @@ function broadcast(event, data) {
   }
 }
 
-function handleRequest(req, res) {
-  const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+function handleRequest(req, res, isTls = false) {
+  const hostHeader = req.headers.host || "localhost";
+  const hostName = hostHeader.split(":")[0];
+  const urlObj = new URL(req.url || "/", `${isTls ? "https" : "http"}://${hostHeader}`);
   const pathname = urlObj.pathname;
+
+  // Auto-upgrade plain HTTP /cam or /?camera requests from LAN phones straight to HTTPS (required for mobile camera API!)
+  if (
+    !isTls &&
+    httpsEnabled &&
+    hostName !== "localhost" &&
+    hostName !== "127.0.0.1" &&
+    (pathname === "/cam" || urlObj.searchParams.has("camera"))
+  ) {
+    res.writeHead(302, { Location: `https://${hostName}:${HTTPS_PORT}/cam` });
+    res.end();
+    return;
+  }
 
   if (pathname === "/api/lan-info" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -155,7 +170,17 @@ function handleRequest(req, res) {
     req.on("end", () => {
       latestFrameBuf = Buffer.concat(chunks);
       frameSeq++;
-      broadcast("phone-frame", { seq: frameSeq });
+      const hasPose = req.headers["x-pose-valid"] === "1";
+      const yaw = Number(req.headers["x-pose-yaw"] || 0);
+      const pitch = Number(req.headers["x-pose-pitch"] || 0);
+      const roll = Number(req.headers["x-pose-roll"] || 0);
+      broadcast("phone-frame", {
+        seq: frameSeq,
+        hasPose,
+        yaw: Number.isFinite(yaw) ? yaw : 0,
+        pitch: Number.isFinite(pitch) ? pitch : 0,
+        roll: Number.isFinite(roll) ? roll : 0,
+      });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, seq: frameSeq }));
     });
@@ -217,21 +242,21 @@ function handleRequest(req, res) {
 const ips = getLocalIPv4();
 const tlsOpts = ensureLanTlsCert(ips);
 
-const httpServer = http.createServer(handleRequest);
+const httpServer = http.createServer((req, res) => handleRequest(req, res, false));
 httpServer.listen(HTTP_PORT, "0.0.0.0", () => {
-  console.log("\n  VAKUUMS // 3D Koda Projekcijas Konsole (Offline LAN Server)");
+  console.log("\n  CODE RAIN // 3D Koda Projekcijas Konsole (Offline LAN Server)");
   console.log(`  Projector Console  : http://localhost:${HTTP_PORT}/`);
   for (const ip of ips) {
-    console.log(`  Wi-Fi Remote UI    : http://${ip}:${HTTP_PORT}/?remote`);
+    console.log(`  Wi-Fi Remote UI    : http://${ip}:${HTTP_PORT}/r`);
   }
 });
 
 if (tlsOpts) {
-  const httpsServer = https.createServer(tlsOpts, handleRequest);
+  const httpsServer = https.createServer(tlsOpts, (req, res) => handleRequest(req, res, true));
   httpsServer.listen(HTTPS_PORT, "0.0.0.0", () => {
     httpsEnabled = true;
     for (const ip of ips) {
-      console.log(`  Phone Camera Feed  : https://${ip}:${HTTPS_PORT}/?camera`);
+      console.log(`  Phone Camera (QR)  : https://${ip}:${HTTPS_PORT}/cam`);
     }
     console.log("");
   });
