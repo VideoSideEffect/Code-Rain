@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency offline LAN HTTP + HTTPS server for CODE RAIN 3D Projection Console.
- * - HTTP  (port 4173): Projector console on localhost + fast LAN remote/touch sync.
- * - HTTPS (port 4443): Auto-generated offline self-signed TLS certificate so ANY
- *   iPhone or Android phone on the same Wi-Fi can stream its live camera directly
- *   into the app at https://<local-ip>:4443/?camera without internet!
+ * - HTTP  (port 4173): Projector console on localhost + fast LAN remote/touch sync +
+ *   offline Android/Xiaomi HTTP camera route (/cam) + Local Root CA download (/ca.crt).
+ * - HTTPS (port 4443): Auto-generated persistent Local Root CA + dynamically signed
+ *   server certificate (auto-updates if laptop switches Wi-Fi routers!) so phones can
+ *   either trust the local CA once for zero-warning green-padlock HTTPS, OR use plain
+ *   HTTP /cam with Chrome's insecure-origin flag on 100% offline routers!
  */
 import http from "node:http";
 import https from "node:https";
+import tls from "node:tls";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -27,6 +30,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".crt": "application/x-x509-ca-cert",
 };
 
 function getLocalIPv4() {
@@ -43,35 +47,42 @@ function getLocalIPv4() {
   return ips;
 }
 
-/** Generates a local self-signed TLS cert with SANs for current LAN IPs (100% offline via macOS openssl). */
+const CA_KEY_PATH = path.join(CERT_DIR, "code-rain-ca.key");
+const CA_CERT_PATH = path.join(CERT_DIR, "code-rain-ca.crt");
+const SRV_KEY_PATH = path.join(CERT_DIR, "server.key");
+const SRV_CERT_PATH = path.join(CERT_DIR, "server.crt");
+const IP_STAMP_PATH = path.join(CERT_DIR, "ips-v2.txt");
+
+let currentIpStamp = "";
+let currentTlsContext = null;
+let hasCaCert = false;
+
+/**
+ * Generates a persistent offline Local Root CA (installable once on Android/Xiaomi/iPhone
+ * for zero SSL warnings even without internet) and signs a 397-day leaf server certificate
+ * covering all current LAN IPv4 addresses. Re-signs automatically if Wi-Fi IP changes!
+ */
 function ensureLanTlsCert(ips) {
   try {
     fs.mkdirSync(CERT_DIR, { recursive: true });
-    const keyPath = path.join(CERT_DIR, "lan.key");
-    const certPath = path.join(CERT_DIR, "lan.crt");
-    const ipStampPath = path.join(CERT_DIR, "ips.txt");
-    const stamp = ips.join(",");
 
-    const needsRegen =
-      !fs.existsSync(keyPath) ||
-      !fs.existsSync(certPath) ||
-      !fs.existsSync(ipStampPath) ||
-      fs.readFileSync(ipStampPath, "utf8").trim() !== stamp;
-
-    if (needsRegen) {
-      const sanEntries = ["DNS:localhost", "IP:127.0.0.1", ...ips.map((ip) => `IP:${ip}`)].join(",");
-      const cnfPath = path.join(CERT_DIR, "openssl.cnf");
+    // 1. Persistent Local Root CA (created once, kept across router switches)
+    if (!fs.existsSync(CA_KEY_PATH) || !fs.existsSync(CA_CERT_PATH)) {
+      const caCnf = path.join(CERT_DIR, "ca.cnf");
       fs.writeFileSync(
-        cnfPath,
+        caCnf,
         [
           "[req]",
           "distinguished_name=dn",
-          "x509_extensions=v3_req",
+          "x509_extensions=v3_ca",
           "prompt=no",
           "[dn]",
-          "CN=CODE RAIN Local Projection LAN",
-          "[v3_req]",
-          `subjectAltName=${sanEntries}`,
+          "CN=CODE RAIN Local Offline CA",
+          "O=CODE RAIN Projection Console",
+          "[v3_ca]",
+          "basicConstraints=critical,CA:TRUE",
+          "keyUsage=critical,keyCertSign,cRLSign",
+          "subjectKeyIdentifier=hash",
         ].join("\n"),
       );
       execFileSync("openssl", [
@@ -81,22 +92,105 @@ function ensureLanTlsCert(ips) {
         "rsa:2048",
         "-sha256",
         "-days",
-        "365",
+        "3650",
         "-nodes",
         "-keyout",
-        keyPath,
+        CA_KEY_PATH,
         "-out",
-        certPath,
+        CA_CERT_PATH,
         "-config",
-        cnfPath,
+        caCnf,
       ]);
-      fs.writeFileSync(ipStampPath, stamp);
     }
-    return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+    hasCaCert = fs.existsSync(CA_CERT_PATH);
+
+    // 2. Server leaf certificate signed by our Local Root CA for current LAN IPs
+    const stamp = ips.slice().sort().join(",");
+    const needsRegen =
+      !fs.existsSync(SRV_KEY_PATH) ||
+      !fs.existsSync(SRV_CERT_PATH) ||
+      !fs.existsSync(IP_STAMP_PATH) ||
+      fs.readFileSync(IP_STAMP_PATH, "utf8").trim() !== stamp;
+
+    if (needsRegen) {
+      const sanEntries = ["DNS:localhost", "IP:127.0.0.1", ...ips.map((ip) => `IP:${ip}`)].join(",");
+      const srvCsr = path.join(CERT_DIR, "server.csr");
+      const srvCnf = path.join(CERT_DIR, "server.cnf");
+      const extCnf = path.join(CERT_DIR, "server-ext.cnf");
+
+      fs.writeFileSync(
+        srvCnf,
+        [
+          "[req]",
+          "distinguished_name=dn",
+          "prompt=no",
+          "[dn]",
+          "CN=CODE RAIN Local Server",
+        ].join("\n"),
+      );
+      fs.writeFileSync(
+        extCnf,
+        [
+          "basicConstraints=CA:FALSE",
+          "keyUsage=digitalSignature,keyEncipherment",
+          "extendedKeyUsage=serverAuth",
+          `subjectAltName=${sanEntries}`,
+        ].join("\n"),
+      );
+
+      execFileSync("openssl", [
+        "req",
+        "-new",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        SRV_KEY_PATH,
+        "-out",
+        srvCsr,
+        "-config",
+        srvCnf,
+      ]);
+      execFileSync("openssl", [
+        "x509",
+        "-req",
+        "-in",
+        srvCsr,
+        "-CA",
+        CA_CERT_PATH,
+        "-CAkey",
+        CA_KEY_PATH,
+        "-CAcreateserial",
+        "-out",
+        SRV_CERT_PATH,
+        "-days",
+        "397",
+        "-sha256",
+        "-extfile",
+        extCnf,
+      ]);
+      fs.writeFileSync(IP_STAMP_PATH, stamp);
+    }
+
+    currentIpStamp = stamp;
+    const key = fs.readFileSync(SRV_KEY_PATH);
+    const cert = fs.readFileSync(SRV_CERT_PATH);
+    const ca = fs.readFileSync(CA_CERT_PATH);
+    currentTlsContext = tls.createSecureContext({ key, cert, ca });
+    return { key, cert, ca };
   } catch (err) {
-    console.warn("  [warn] Could not generate local HTTPS cert (phone camera over LAN requires HTTPS):", err.message);
+    console.warn("  [warn] Could not generate local HTTPS cert:", err.message);
     return null;
   }
+}
+
+function refreshCertIfNetworkChanged() {
+  const ips = getLocalIPv4();
+  const stamp = ips.slice().sort().join(",");
+  if (stamp && stamp !== currentIpStamp) {
+    ensureLanTlsCert(ips);
+  }
+  return ips;
 }
 
 const clients = new Set();
@@ -119,30 +213,34 @@ function broadcast(event, data) {
 
 function handleRequest(req, res, isTls = false) {
   const hostHeader = req.headers.host || "localhost";
-  const hostName = hostHeader.split(":")[0];
   const urlObj = new URL(req.url || "/", `${isTls ? "https" : "http"}://${hostHeader}`);
   const pathname = urlObj.pathname;
 
-  // Auto-upgrade plain HTTP /cam or /?camera requests from LAN phones straight to HTTPS (required for mobile camera API!)
-  if (
-    !isTls &&
-    httpsEnabled &&
-    hostName !== "localhost" &&
-    hostName !== "127.0.0.1" &&
-    (pathname === "/cam" || urlObj.searchParams.has("camera"))
-  ) {
-    res.writeHead(302, { Location: `https://${hostName}:${HTTPS_PORT}/cam` });
-    res.end();
+  // Serve installable Local Root CA certificate over plain HTTP (works 100% offline!)
+  if (pathname === "/ca.crt" && req.method === "GET") {
+    if (!fs.existsSync(CA_CERT_PATH)) {
+      res.writeHead(404);
+      res.end("Local CA certificate not generated");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/x-x509-ca-cert",
+      "Content-Disposition": 'attachment; filename="code-rain-ca.crt"',
+      "Cache-Control": "no-store",
+    });
+    fs.createReadStream(CA_CERT_PATH).pipe(res);
     return;
   }
 
   if (pathname === "/api/lan-info" && req.method === "GET") {
+    const ips = refreshCertIfNetworkChanged();
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
-        ips: getLocalIPv4(),
+        ips,
         port: HTTP_PORT,
         httpsPort: httpsEnabled ? HTTPS_PORT : null,
+        hasCa: hasCaCert,
         clients: clients.size,
         phoneFrames: frameSeq,
       }),
@@ -245,18 +343,28 @@ const tlsOpts = ensureLanTlsCert(ips);
 const httpServer = http.createServer((req, res) => handleRequest(req, res, false));
 httpServer.listen(HTTP_PORT, "0.0.0.0", () => {
   console.log("\n  CODE RAIN // 3D Koda Projekcijas Konsole (Offline LAN Server)");
-  console.log(`  Projector Console  : http://localhost:${HTTP_PORT}/`);
+  console.log(`  Projector Console       : http://localhost:${HTTP_PORT}/`);
   for (const ip of ips) {
-    console.log(`  Wi-Fi Remote UI    : http://${ip}:${HTTP_PORT}/r`);
+    console.log(`  Offline Camera (Android): http://${ip}:${HTTP_PORT}/cam`);
+    console.log(`  Installable Local CA    : http://${ip}:${HTTP_PORT}/ca.crt`);
+    console.log(`  Wi-Fi Remote UI         : http://${ip}:${HTTP_PORT}/r`);
   }
 });
 
 if (tlsOpts) {
-  const httpsServer = https.createServer(tlsOpts, (req, res) => handleRequest(req, res, true));
+  const httpsServer = https.createServer(
+    {
+      ...tlsOpts,
+      SNICallback: (_servername, cb) => {
+        cb(null, currentTlsContext);
+      },
+    },
+    (req, res) => handleRequest(req, res, true),
+  );
   httpsServer.listen(HTTPS_PORT, "0.0.0.0", () => {
     httpsEnabled = true;
     for (const ip of ips) {
-      console.log(`  Phone Camera (QR)  : https://${ip}:${HTTPS_PORT}/cam`);
+      console.log(`  HTTPS Camera (CA/iOS)   : https://${ip}:${HTTPS_PORT}/cam`);
     }
     console.log("");
   });

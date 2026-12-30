@@ -27,6 +27,7 @@ interface LanInfo {
   ips: string[];
   port: number;
   httpsPort?: number | null;
+  hasCa?: boolean;
   clients: number;
   phoneFrames?: number;
 }
@@ -46,6 +47,7 @@ function ProjectorConsole() {
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [lanInfo, setLanInfo] = useState<LanInfo | null>(null);
+  const [qrMode, setQrMode] = useState<"http" | "https">("http");
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [panel, setPanel] = useState(true);
   const [projector, setProjector] = useState(false);
@@ -929,15 +931,34 @@ function ProjectorConsole() {
                   <p className="text-amber-50/70">{str.phoneGuideStep1}</p>
                   {lanInfo ? (
                     <div className="space-y-2">
-                      {!lanInfo.httpsPort && (
+                      {/* Offline Router HTTP (Xiaomi/Android — no Chrome captive portal trap!) vs HTTPS (CA / iPhone) */}
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          active={qrMode === "http"}
+                          onClick={() => setQrMode("http")}
+                          className="!px-1.5 !py-1.5 text-[9.5px]"
+                        >
+                          Offline / Xiaomi (HTTP)
+                        </Button>
+                        <Button
+                          active={qrMode === "https"}
+                          onClick={() => setQrMode("https")}
+                          className="!px-1.5 !py-1.5 text-[9.5px]"
+                        >
+                          HTTPS (CA / iPhone)
+                        </Button>
+                      </div>
+                      {qrMode === "https" && !lanInfo.httpsPort && (
                         <p className="rounded border border-amber-400/40 bg-amber-500/15 p-2 text-[9.5px] text-amber-200">
                           {str.phoneGuideNoHttps}
                         </p>
                       )}
                       {(lanInfo.ips.length ? lanInfo.ips : ["localhost"]).slice(0, 1).map((ip) => {
-                        const camUrl = lanInfo.httpsPort
+                        const useHttps = qrMode === "https" && !!lanInfo.httpsPort;
+                        const camUrl = useHttps
                           ? `https://${ip}:${lanInfo.httpsPort}/cam`
                           : `http://${ip}:${lanInfo.port}/cam`;
+                        const caUrl = `http://${ip}:${lanInfo.port}/ca.crt`;
                         return (
                           <div key={ip} className="space-y-2">
                             <div className="flex justify-center py-1">
@@ -958,10 +979,22 @@ function ProjectorConsole() {
                                 {copiedUrl === camUrl ? str.copiedBtn : str.copyBtn}
                               </button>
                             </div>
+                            {lanInfo.hasCa && (
+                              <a
+                                href={caUrl}
+                                className="block rounded border border-emerald-400/30 bg-emerald-950/30 px-2 py-1.5 text-center text-[9.5px] text-emerald-200 hover:bg-emerald-900/40"
+                              >
+                                🔒 Lokālais CA sertifikāts (0 brīdinājumu HTTPS): {caUrl.replace(/^http:\/\//, "")}
+                              </a>
+                            )}
                           </div>
                         );
                       })}
-                      <p className="text-amber-50/60">{str.phoneGuideStep3}</p>
+                      <p className="text-[9.5px] text-amber-50/60">
+                        {qrMode === "http"
+                          ? "Bezsaistes rūterim ar Xiaomi/Android: noskenē HTTP QR — lapā ar 1 klikšķi nokopēsi Chrome iestatījumu vai CA sertifikātu (0 brīdinājumu bez interneta!)."
+                          : str.phoneGuideStep3}
+                      </p>
                     </div>
                   ) : (
                     <p className="text-amber-300/80">{str.phoneGuideOffline}</p>

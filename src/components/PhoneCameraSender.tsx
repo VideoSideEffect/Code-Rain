@@ -87,6 +87,8 @@ export function PhoneCameraSender() {
   const [uptimeSec, setUptimeSec] = useState(0);
   const [framesSent, setFramesSent] = useState(0);
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
+  const [httpsPort, setHttpsPort] = useState<number>(4443);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -124,8 +126,15 @@ export function PhoneCameraSender() {
 
   const isSecure = typeof window !== "undefined" && window.isSecureContext;
 
-  // Listen to live Console SSE telemetry so the phone shows real-time scan progress & triangles!
+  // Listen to live Console SSE telemetry & discover exact HTTPS port
   useEffect(() => {
+    void fetch("/api/lan-info")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { httpsPort?: number | null } | null) => {
+        if (d?.httpsPort) setHttpsPort(d.httpsPort);
+      })
+      .catch(() => {});
+
     const es = new EventSource("/api/events");
     es.addEventListener("telemetry", (ev) => {
       try {
@@ -623,17 +632,76 @@ export function PhoneCameraSender() {
         </header>
 
         {!isSecure && (
-          <div className="rounded-lg border border-amber-400/40 bg-amber-500/10 p-3 text-[11px] leading-relaxed text-amber-100">
-            <p className="font-semibold text-amber-200">HTTPS required for phone camera access</p>
-            <p className="mt-1 text-amber-50/75">
-              Mobile browsers block cameras on plain <code>http://</code> LAN addresses. Switch to the secure local address:
-            </p>
-            <a
-              href={`https://${window.location.hostname}:4443/cam`}
-              className="mt-2 inline-block rounded border border-amber-300/50 bg-amber-500/20 px-3 py-1.5 font-semibold text-amber-100"
-            >
-              Open https://{window.location.hostname}:4443/cam
-            </a>
+          <div className="space-y-3 rounded-xl border border-amber-400/45 bg-amber-950/25 p-3.5 text-[11px] leading-relaxed text-amber-100">
+            <div>
+              <p className="font-bold text-amber-200">Bezsaistes rūtera iestatīšana (Xiaomi / Android — 0 brīdinājumu!)</p>
+              <p className="mt-1 text-[10.5px] text-amber-50/75">
+                Chrome bloķē kameru bez HTTPS, bet rūterī bez interneta bloķē pašparakstītu HTTPS ar “Connect to Wi-Fi”. Izvēlies <b>vienu</b> no diviem vienreizējiem risinājumiem (pēc tam 0 brīdinājumu uz visiem laikiem!):
+              </p>
+            </div>
+
+            {/* Option 1: Chrome insecure-origin flag (15 seconds, ZERO cert warnings, works over plain HTTP!) */}
+            <div className="space-y-2 rounded-lg border border-emerald-400/35 bg-black/55 p-2.5">
+              <p className="font-semibold text-emerald-300">1. Ātrākais (15 sek · Chrome flag · bez HTTPS):</p>
+              <p className="text-[10px] text-amber-50/75">
+                a) Nokopē šo adresi un atver jaunā Chrome cilnē:
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  const fl = "chrome://flags/#unsafely-treat-insecure-origin-as-secure";
+                  void navigator.clipboard?.writeText(fl).catch(() => {});
+                  setCopiedKey("flag");
+                  setTimeout(() => setCopiedKey(null), 2000);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded border border-emerald-400/35 bg-emerald-950/40 px-2.5 py-1.5 text-left text-[10px] font-semibold text-emerald-200"
+              >
+                <span className="truncate">chrome://flags/#unsafely-treat-insecure-origin-as-secure</span>
+                <span className="shrink-0 rounded bg-emerald-500/25 px-1.5 py-0.5 text-[9.5px]">
+                  {copiedKey === "flag" ? "Nokopēts ✓" : "Kopēt"}
+                </span>
+              </button>
+              <p className="text-[10px] text-amber-50/75">
+                b) Ielīmē šo rūtera adresi tajā laukā, ieslēdz <b>Enabled</b> un spied <b>Relaunch</b>:
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  const orig = window.location.origin;
+                  void navigator.clipboard?.writeText(orig).catch(() => {});
+                  setCopiedKey("origin");
+                  setTimeout(() => setCopiedKey(null), 2000);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded border border-amber-300/40 bg-amber-950/40 px-2.5 py-1.5 text-left text-[10.5px] font-semibold text-amber-200"
+              >
+                <span className="truncate">{typeof window !== "undefined" ? window.location.origin : ""}</span>
+                <span className="shrink-0 rounded bg-amber-500/25 px-1.5 py-0.5 text-[9.5px]">
+                  {copiedKey === "origin" ? "Nokopēts ✓" : "Kopēt"}
+                </span>
+              </button>
+            </div>
+
+            {/* Option 2: Install Local Root CA certificate on Xiaomi HyperOS (Green Padlock HTTPS, works offline!) */}
+            <div className="space-y-2 rounded-lg border border-amber-300/30 bg-black/55 p-2.5">
+              <p className="font-semibold text-amber-200">2. Vai uzstādi lokālo CA sertifikātu (zaļā atslēga HTTPS):</p>
+              <p className="text-[10px] text-amber-50/75">
+                Lejupielādē sertifikātu → Xiaomi <b>Settings → Fingerprints/Security → Privacy → Encryption &amp; credentials → Install a certificate → CA certificate</b> → izvēlies <code>code-rain-ca.crt</code>.
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                <a
+                  href="/ca.crt"
+                  className="rounded border border-amber-300/50 bg-amber-500/20 px-2.5 py-1.5 text-center text-[10px] font-semibold text-amber-100"
+                >
+                  🔒 Lejupielādēt CA
+                </a>
+                <a
+                  href={`https://${window.location.hostname}:${httpsPort}/cam`}
+                  className="rounded border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1.5 text-center text-[10px] font-semibold text-emerald-200"
+                >
+                  Atvērt HTTPS /cam
+                </a>
+              </div>
+            </div>
           </div>
         )}
 
