@@ -76,6 +76,8 @@ export class Engine {
   private phoneFetchStartMs = 0;
   private phoneSeq = 0;
   private phoneLastRecvMs = 0;
+  private phoneConnectedAtMs = 0;
+  private phoneFallbackActive = false;
 
   private stream: MediaStream | null = null;
   private fileUrl: string | null = null;
@@ -633,6 +635,8 @@ export class Engine {
     this.status = "Gaida telefona kameras straumi…";
     this.error = "";
     this.needsReset = true;
+    this.phoneConnectedAtMs = performance.now();
+    this.phoneFallbackActive = false;
     this.analyzer.reset();
     this.fetchPhoneFrame(this.phoneSeq + 1);
   }
@@ -884,6 +888,8 @@ export class Engine {
     if (this.source === "demo") return { el: this.demo.canvas, w: 640, h: 360 };
     if (this.source === "touch") return { el: this.touch.canvas, w: 640, h: 360 };
     if (this.source === "phone") {
+      // Never-stop projection guard: if phone drops Wi-Fi or battery dies for >12s, keep ambient demo alive until phone returns!
+      if (this.phoneFallbackActive) return { el: this.demo.canvas, w: 640, h: 360 };
       return { el: this.phoneCanvas, w: this.phoneCanvas.width, h: this.phoneCanvas.height };
     }
     if (this.video.readyState < 2 || !this.video.videoWidth) return null;
@@ -928,13 +934,32 @@ export class Engine {
         fresh = true;
       }
     } else if (this.source === "phone") {
+      const nowMs = performance.now();
       if (this.phoneFrameReady) {
         this.phoneFrameReady = false;
+        if (this.phoneFallbackActive) {
+          this.phoneFallbackActive = false;
+          this.needsReset = true;
+        }
         fresh = true;
-      } else if (!this.phoneFetching && performance.now() - this.phoneLastRecvMs > 320) {
-        // Resilient Wi-Fi fallback poll in case an SSE notification was dropped
-        this.phoneLastRecvMs = performance.now();
-        this.fetchPhoneFrame(this.phoneSeq + 1);
+      } else {
+        const refMs = this.phoneLastRecvMs > 0 ? this.phoneLastRecvMs : this.phoneConnectedAtMs;
+        const silentMs = nowMs - refMs;
+        if (!this.phoneFetching && silentMs > 400) {
+          this.fetchPhoneFrame(this.phoneSeq + 1);
+        }
+        // Seamless all-night failover: if phone goes silent >12s, keep projection alive until phone reconnects!
+        if (silentMs > 12000 && this.scanner.state !== "scanning") {
+          if (!this.phoneFallbackActive) {
+            this.phoneFallbackActive = true;
+            this.status = "Gaida telefonu (rezerves projekcija aktīva)";
+          }
+          if (this.frameClock >= 1 / 30) {
+            this.frameClock = 0;
+            this.demo.draw(this.time, false, false, null);
+            fresh = true;
+          }
+        }
       }
     } else if (this.video.currentTime !== this.lastVideoTime) {
       this.lastVideoTime = this.video.currentTime;
@@ -986,6 +1011,15 @@ export class Engine {
 
   private tick = (now: number) => {
     this.raf = requestAnimationFrame(this.tick);
+    try {
+      this.tickInner(now);
+    } catch (err) {
+      // Never allow a single transient GPU/video hiccup to freeze an 8-hour live projection!
+      console.warn("CODE RAIN frame guard recovered:", err);
+    }
+  };
+
+  private tickInner(now: number) {
     const raw = (now - this.last) / 1000;
     this.last = now;
     const dt = Math.min(0.1, Math.max(0.001, raw));

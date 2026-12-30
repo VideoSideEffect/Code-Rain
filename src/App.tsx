@@ -47,6 +47,7 @@ function ProjectorConsole() {
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [lanInfo, setLanInfo] = useState<LanInfo | null>(null);
+  const [selectedIp, setSelectedIp] = useState<string>("");
   const [qrMode, setQrMode] = useState<"http" | "https">("http");
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [panel, setPanel] = useState(true);
@@ -953,7 +954,34 @@ function ProjectorConsole() {
                           {str.phoneGuideNoHttps}
                         </p>
                       )}
-                      {(lanInfo.ips.length ? lanInfo.ips : ["localhost"]).slice(0, 1).map((ip) => {
+                      {/* Multi-adapter Windows IP picker (automatically prioritizes real Wi-Fi/Ethernet like 192.168.0.46) */}
+                      {lanInfo.ips.length > 1 && (
+                        <div className="flex flex-wrap gap-1">
+                          {lanInfo.ips.map((ip) => {
+                            const activeIp = selectedIp && lanInfo.ips.includes(selectedIp) ? selectedIp : lanInfo.ips[0];
+                            return (
+                              <button
+                                key={ip}
+                                type="button"
+                                onClick={() => setSelectedIp(ip)}
+                                className={cn(
+                                  "rounded border px-2 py-0.5 text-[9.5px]",
+                                  activeIp === ip
+                                    ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                                    : "border-white/15 bg-black/40 text-amber-50/55 hover:border-amber-200/40",
+                                )}
+                              >
+                                {ip}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {(() => {
+                        const ip =
+                          selectedIp && lanInfo.ips.includes(selectedIp)
+                            ? selectedIp
+                            : (lanInfo.ips[0] ?? "localhost");
                         const useHttps = qrMode === "https" && !!lanInfo.httpsPort;
                         const camUrl = useHttps
                           ? `https://${ip}:${lanInfo.httpsPort}/cam`
@@ -989,7 +1017,7 @@ function ProjectorConsole() {
                             )}
                           </div>
                         );
-                      })}
+                      })()}
                       <p className="text-[9.5px] text-amber-50/60">
                         {qrMode === "http"
                           ? "Bezsaistes rūterim ar Xiaomi/Android: noskenē HTTP QR — lapā ar 1 klikšķi nokopēsi Chrome iestatījumu vai CA sertifikātu (0 brīdinājumu bez interneta!)."
