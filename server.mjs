@@ -203,6 +203,10 @@ let httpsEnabled = false;
 function broadcast(event, data) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) {
+    if (res.writableEnded || res.destroyed) {
+      clients.delete(res);
+      continue;
+    }
     try {
       res.write(payload);
     } catch {
@@ -211,10 +215,35 @@ function broadcast(event, data) {
   }
 }
 
+// Keep SSE streams alive through idle Wi-Fi routers & prune dead mobile sockets cleanly
+setInterval(() => {
+  for (const res of clients) {
+    if (res.writableEnded || res.destroyed) {
+      clients.delete(res);
+      continue;
+    }
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clients.delete(res);
+    }
+  }
+}, 10000).unref();
+
 function handleRequest(req, res, isTls = false) {
+  req.socket?.setNoDelay?.(true);
   const hostHeader = req.headers.host || "localhost";
   const urlObj = new URL(req.url || "/", `${isTls ? "https" : "http"}://${hostHeader}`);
   const pathname = urlObj.pathname;
+
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Pose-Valid, X-Pose-Yaw, X-Pose-Pitch, X-Pose-Roll");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
 
   // Serve installable Local Root CA certificate over plain HTTP (works 100% offline!)
   if (pathname === "/ca.crt" && req.method === "GET") {
@@ -251,14 +280,19 @@ function handleRequest(req, res, isTls = false) {
   if (pathname === "/api/events" && req.method === "GET") {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     });
+    res.flushHeaders?.();
     res.write(": connected\n\n");
     if (latestState) res.write(`event: state\ndata: ${JSON.stringify(latestState)}\n\n`);
     if (latestTelemetry) res.write(`event: telemetry\ndata: ${JSON.stringify(latestTelemetry)}\n\n`);
     clients.add(res);
-    req.on("close", () => clients.delete(res));
+    const cleanup = () => clients.delete(res);
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    res.on("error", cleanup);
     return;
   }
 

@@ -69,11 +69,11 @@ export class Engine {
   private scanner = new RoomScanner();
 
   private video = document.createElement("video");
-  private phoneImg = new Image();
   private phoneCanvas = document.createElement("canvas");
   private phoneCtx: CanvasRenderingContext2D;
   private phoneFrameReady = false;
   private phoneFetching = false;
+  private phoneFetchStartMs = 0;
   private phoneSeq = 0;
   private phoneLastRecvMs = 0;
 
@@ -652,22 +652,59 @@ export class Engine {
   }
 
   private fetchPhoneFrame(seq: number) {
-    if (this.phoneFetching) return;
+    const now = performance.now();
+    if (this.phoneFetching && now - this.phoneFetchStartMs < 1800) return;
     this.phoneFetching = true;
-    this.phoneImg.onload = () => {
-      this.phoneCanvas.width = this.phoneImg.naturalWidth || 480;
-      this.phoneCanvas.height = this.phoneImg.naturalHeight || 270;
-      this.phoneCtx.drawImage(this.phoneImg, 0, 0);
-      this.phoneFrameReady = true;
-      this.phoneSeq = seq;
-      this.phoneLastRecvMs = performance.now();
-      this.status = "Telefona kamera tiešraidē";
-      this.phoneFetching = false;
-    };
-    this.phoneImg.onerror = () => {
-      this.phoneFetching = false;
-    };
-    this.phoneImg.src = `/api/phone-frame?seq=${seq}&t=${Date.now()}`;
+    this.phoneFetchStartMs = now;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 1600);
+
+    void fetch(`/api/phone-frame?seq=${seq}&t=${Date.now()}`, {
+      cache: "no-store",
+      signal: ctrl.signal,
+    })
+      .then(async (res) => {
+        if (res.status === 204 || !res.ok) return;
+        const srvSeq = Number(res.headers.get("X-Frame-Seq") || seq);
+        if (srvSeq > 0 && srvSeq === this.phoneSeq && this.phoneLastRecvMs > 0) return;
+        const blob = await res.blob();
+        if (!blob.size) return;
+        if (typeof createImageBitmap === "function") {
+          const bmp = await createImageBitmap(blob);
+          this.phoneCanvas.width = bmp.width || 480;
+          this.phoneCanvas.height = bmp.height || 270;
+          this.phoneCtx.drawImage(bmp, 0, 0);
+          bmp.close();
+        } else {
+          const url = URL.createObjectURL(blob);
+          await new Promise<void>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => {
+              this.phoneCanvas.width = img.naturalWidth || 480;
+              this.phoneCanvas.height = img.naturalHeight || 270;
+              this.phoneCtx.drawImage(img, 0, 0);
+              URL.revokeObjectURL(url);
+              resolve();
+            };
+            img.onerror = () => {
+              URL.revokeObjectURL(url);
+              reject(new Error("img decode error"));
+            };
+            img.src = url;
+          });
+        }
+        this.phoneFrameReady = true;
+        this.phoneSeq = srvSeq || seq;
+        this.phoneLastRecvMs = performance.now();
+        this.status = "Telefona kamera tiešraidē";
+      })
+      .catch(() => {
+        /* transient Wi-Fi drop — next frame or fallback poll recovers automatically */
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        this.phoneFetching = false;
+      });
   }
 
   async loadVideoFile(file: File) {

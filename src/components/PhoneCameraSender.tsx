@@ -86,6 +86,7 @@ export function PhoneCameraSender() {
   const [sentFps, setSentFps] = useState(0);
   const [uptimeSec, setUptimeSec] = useState(0);
   const [framesSent, setFramesSent] = useState(0);
+  const [txStatus, setTxStatus] = useState<"idle" | "ok" | "stalled">("idle");
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
   const [httpsPort, setHttpsPort] = useState<number>(4443);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -244,6 +245,7 @@ export function PhoneCameraSender() {
     setStreaming(false);
     setDimMode(false);
     setSentFps(0);
+    setTxStatus("idle");
   }, [releaseWakeLock]);
 
   const startStream = useCallback(
@@ -305,6 +307,9 @@ export function PhoneCameraSender() {
         const edgeMap = new Float32Array(aw * ah);
 
         let inFlight = false;
+        let inFlightSince = 0;
+        let lastOkMs = performance.now();
+        let consecutiveFails = 0;
         let lastFrameMs = performance.now();
 
         timerRef.current = window.setInterval(() => {
@@ -312,268 +317,285 @@ export function PhoneCameraSender() {
           const dt = Math.min(0.2, Math.max(0.02, (nowMs - lastFrameMs) / 1000));
           lastFrameMs = nowMs;
           setUptimeSec(Math.floor((Date.now() - startTimeRef.current) / 1000));
+
+          // Hard watchdog: never allow a stalled Wi-Fi POST to deadlock the transmitter!
+          if (inFlight && nowMs - inFlightSince > 2200) {
+            inFlight = false;
+          }
           if (inFlight || vid.readyState < 2) return;
           inFlight = true;
-          // Center-crop cover so portrait & landscape phone orientation never stretches the image!
-          const vw = vid.videoWidth || snap.width;
-          const vh = vid.videoHeight || snap.height;
-          const srcAsp = vw / Math.max(1, vh);
-          const dstAsp = snap.width / snap.height;
-          let sx = 0, sy = 0, sw = vw, sh = vh;
-          if (srcAsp > dstAsp) {
-            sw = vh * dstAsp;
-            sx = (vw - sw) * 0.5;
-          } else if (srcAsp < dstAsp) {
-            sh = vw / dstAsp;
-            sy = (vh - sh) * 0.5;
-          }
-          ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, snap.width, snap.height);
+          inFlightSince = nowMs;
 
-          // ── Polycam-Style Real-Time AR 3D Mesh Viewfinder Overlay ──
-          const ov = overlayRef.current;
-          if (ov) {
-            const og = ov.getContext("2d")!;
-            og.clearRect(0, 0, ov.width, ov.height);
-            const isScanning = scanStateRef.current === "scanning";
-            if (meshOnRef.current || isScanning) {
-              sctx.drawImage(snap, 0, 0, aw, ah);
-              const sd = sctx.getImageData(0, 0, aw, ah).data;
-              for (let i = 0; i < aw * ah; i++) {
-                currLuma[i] = (sd[i * 4] * 0.299 + sd[i * 4 + 1] * 0.587 + sd[i * 4 + 2] * 0.114) / 255;
-              }
-              edgeMap.fill(0);
-              for (let y = 1; y < ah - 1; y++) {
-                for (let x = 1; x < aw - 1; x++) {
-                  const gx =
-                    -currLuma[(y - 1) * aw + (x - 1)] +
-                    currLuma[(y - 1) * aw + (x + 1)] -
-                    2 * currLuma[y * aw + (x - 1)] +
-                    2 * currLuma[y * aw + (x + 1)] -
-                    currLuma[(y + 1) * aw + (x - 1)] +
-                    currLuma[(y + 1) * aw + (x + 1)];
-                  const gy =
-                    -currLuma[(y - 1) * aw + (x - 1)] -
-                    2 * currLuma[(y - 1) * aw + x] -
-                    currLuma[(y - 1) * aw + (x + 1)] +
-                    currLuma[(y + 1) * aw + (x - 1)] +
-                    2 * currLuma[(y + 1) * aw + x] +
-                    currLuma[(y + 1) * aw + (x + 1)];
-                  edgeMap[y * aw + x] = Math.min(1, Math.hypot(gx, gy) * 1.45);
+          try {
+            // Center-crop cover so portrait & landscape phone orientation never stretches the image!
+            const vw = vid.videoWidth || snap.width;
+            const vh = vid.videoHeight || snap.height;
+            const srcAsp = vw / Math.max(1, vh);
+            const dstAsp = snap.width / snap.height;
+            let sx = 0, sy = 0, sw = vw, sh = vh;
+            if (srcAsp > dstAsp) {
+              sw = vh * dstAsp;
+              sx = (vw - sw) * 0.5;
+            } else if (srcAsp < dstAsp) {
+              sh = vw / dstAsp;
+              sy = (vh - sh) * 0.5;
+            }
+            ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, snap.width, snap.height);
+
+            // ── Polycam-Style Real-Time AR 3D Mesh Viewfinder Overlay ──
+            const ov = overlayRef.current;
+            if (ov) {
+              const og = ov.getContext("2d")!;
+              og.clearRect(0, 0, ov.width, ov.height);
+              const isScanning = scanStateRef.current === "scanning";
+              if (meshOnRef.current || isScanning) {
+                sctx.drawImage(snap, 0, 0, aw, ah);
+                const sd = sctx.getImageData(0, 0, aw, ah).data;
+                for (let i = 0; i < aw * ah; i++) {
+                  currLuma[i] = (sd[i * 4] * 0.299 + sd[i * 4 + 1] * 0.587 + sd[i * 4 + 2] * 0.114) / 255;
                 }
-              }
+                edgeMap.fill(0);
+                for (let y = 1; y < ah - 1; y++) {
+                  for (let x = 1; x < aw - 1; x++) {
+                    const gx =
+                      -currLuma[(y - 1) * aw + (x - 1)] +
+                      currLuma[(y - 1) * aw + (x + 1)] -
+                      2 * currLuma[y * aw + (x - 1)] +
+                      2 * currLuma[y * aw + (x + 1)] -
+                      currLuma[(y + 1) * aw + (x - 1)] +
+                      currLuma[(y + 1) * aw + (x + 1)];
+                    const gy =
+                      -currLuma[(y - 1) * aw + (x - 1)] -
+                      2 * currLuma[(y - 1) * aw + x] -
+                      currLuma[(y - 1) * aw + (x + 1)] +
+                      currLuma[(y + 1) * aw + (x - 1)] +
+                      2 * currLuma[(y + 1) * aw + x] +
+                      currLuma[(y + 1) * aw + (x + 1)];
+                    edgeMap[y * aw + x] = Math.min(1, Math.hypot(gx, gy) * 1.45);
+                  }
+                }
 
-              // Fallback visual pan/tilt if phone gyro isn't active
-              if (!poseRef.current.valid && arRef.current.prevSmall) {
-                const prev = arRef.current.prevSmall;
-                let best = 1e9, bdx = 0, bdy = 0;
-                for (let dy = -4; dy <= 4; dy += 2) {
-                  for (let dx = -6; dx <= 6; dx += 2) {
-                    let ssd = 0;
-                    for (let y = 8; y < ah - 8; y += 3) {
-                      for (let x = 10; x < aw - 10; x += 3) {
-                        const d = currLuma[y * aw + x] - prev[(y + dy) * aw + (x + dx)];
-                        ssd += d * d;
+                if (!poseRef.current.valid && arRef.current.prevSmall) {
+                  const prev = arRef.current.prevSmall;
+                  let best = 1e9, bdx = 0, bdy = 0;
+                  for (let dy = -4; dy <= 4; dy += 2) {
+                    for (let dx = -6; dx <= 6; dx += 2) {
+                      let ssd = 0;
+                      for (let y = 8; y < ah - 8; y += 3) {
+                        for (let x = 10; x < aw - 10; x += 3) {
+                          const d = currLuma[y * aw + x] - prev[(y + dy) * aw + (x + dx)];
+                          ssd += d * d;
+                        }
+                      }
+                      if (ssd < best) {
+                        best = ssd;
+                        bdx = dx;
+                        bdy = dy;
                       }
                     }
-                    if (ssd < best) {
-                      best = ssd;
-                      bdx = dx;
-                      bdy = dy;
+                  }
+                  poseRef.current.visYaw = wrapAngle(poseRef.current.visYaw - bdx * 0.014);
+                  poseRef.current.visPitch = clamp(poseRef.current.visPitch + bdy * 0.014, -0.95, 0.95);
+                }
+                if (!arRef.current.prevSmall) arRef.current.prevSmall = new Float32Array(aw * ah);
+                arRef.current.prevSmall.set(currLuma);
+
+                const yaw = poseRef.current.valid
+                  ? wrapAngle(poseRef.current.yaw - (poseRef.current.baseYaw ?? 0))
+                  : poseRef.current.visYaw;
+                const pitch = poseRef.current.valid ? poseRef.current.pitch : poseRef.current.visPitch;
+
+                const cp = Math.cos(pitch), sp = Math.sin(pitch);
+                const cy = Math.cos(yaw), sy = Math.sin(yaw);
+                const Fx = sy * cp, Fy = sp, Fz = -cy * cp;
+                const rLen = Math.hypot(-Fz, Fx) || 1;
+                const Rx = -Fz / rLen, Ry = 0, Rz = Fx / rLen;
+                const Ux = Ry * Fz - Rz * Fy;
+                const Uy = Rz * Fx - Rx * Fz;
+                const Uz = Rx * Fy - Ry * Fx;
+
+                const tanY = Math.tan((56 * Math.PI) / 360);
+                const tanX = tanY * (ov.width / ov.height);
+
+                const projX = new Float32Array(AR_COLS * AR_ROWS);
+                const projY = new Float32Array(AR_COLS * AR_ROWS);
+                const projVis = new Uint8Array(AR_COLS * AR_ROWS);
+                const ar = arRef.current;
+                const freshDecay = Math.exp(-dt * 1.9);
+
+                for (let r = 0; r < AR_ROWS; r++) {
+                  const el = AR_EL_MIN + (AR_EL_MAX - AR_EL_MIN) * (r / (AR_ROWS - 1));
+                  const cosEl = Math.cos(el), sinEl = Math.sin(el);
+                  for (let c = 0; c < AR_COLS; c++) {
+                    const idx = r * AR_COLS + c;
+                    ar.fresh[idx] *= freshDecay;
+                    const az = (c / AR_COLS - 0.5) * Math.PI * 2;
+                    const dx = Math.sin(az) * cosEl;
+                    const dy = sinEl;
+                    const dz = -Math.cos(az) * cosEl;
+                    const lz = dx * Fx + dy * Fy + dz * Fz;
+                    if (lz <= 0.2) continue;
+                    const ndcX = (dx * Rx + dy * Ry + dz * Rz) / lz / tanX;
+                    const ndcY = (dx * Ux + dy * Uy + dz * Uz) / lz / tanY;
+                    if (Math.abs(ndcX) > 1.15 || Math.abs(ndcY) > 1.15) continue;
+
+                    const sx_ = (ndcX * 0.5 + 0.5) * ov.width;
+                    const sy_ = (0.5 - ndcY * 0.5) * ov.height;
+                    projX[idx] = sx_;
+                    projY[idx] = sy_;
+                    projVis[idx] = 1;
+
+                    if (Math.abs(ndcX) <= 0.94 && Math.abs(ndcY) <= 0.94) {
+                      const ux = clamp(Math.round((ndcX * 0.5 + 0.5) * (aw - 1)), 1, aw - 2);
+                      const uy = clamp(Math.round((0.5 - ndcY * 0.5) * (ah - 1)), 1, ah - 2);
+                      const eVal = edgeMap[uy * aw + ux];
+                      if (isScanning) {
+                        const prevC = ar.conf[idx];
+                        const centerW = clamp(1.0 - Math.hypot(ndcX * 0.72, ndcY * 0.78), 0.2, 1.0);
+                        ar.conf[idx] = Math.min(1, prevC + (0.32 + eVal * 0.75) * centerW * dt * 2.2);
+                        ar.edge[idx] = Math.max(ar.edge[idx] * 0.92, eVal);
+                        if (prevC < 0.28 && ar.conf[idx] >= 0.14) ar.fresh[idx] = 1.0;
+                      } else {
+                        ar.conf[idx] = 0.35;
+                        ar.edge[idx] = eVal;
+                      }
                     }
                   }
                 }
-                poseRef.current.visYaw = wrapAngle(poseRef.current.visYaw - bdx * 0.014);
-                poseRef.current.visPitch = clamp(poseRef.current.visPitch + bdy * 0.014, -0.95, 0.95);
-              }
-              if (!arRef.current.prevSmall) arRef.current.prevSmall = new Float32Array(aw * ah);
-              arRef.current.prevSmall.set(currLuma);
 
-              const yaw = poseRef.current.valid
-                ? wrapAngle(poseRef.current.yaw - (poseRef.current.baseYaw ?? 0))
-                : poseRef.current.visYaw;
-              const pitch = poseRef.current.valid ? poseRef.current.pitch : poseRef.current.visPitch;
+                og.lineWidth = 0.9;
+                for (let r = 0; r < AR_ROWS - 1; r++) {
+                  for (let c = 0; c < AR_COLS; c++) {
+                    const c1 = (c + 1) % AR_COLS;
+                    const i0 = r * AR_COLS + c;
+                    const i1 = r * AR_COLS + c1;
+                    const i2 = (r + 1) * AR_COLS + c;
+                    const i3 = (r + 1) * AR_COLS + c1;
+                    if (!projVis[i0] || !projVis[i1] || !projVis[i2] || !projVis[i3]) continue;
+                    const minC = Math.min(ar.conf[i0], ar.conf[i1], ar.conf[i2], ar.conf[i3]);
+                    if (minC < 0.14) continue;
+                    if (Math.abs(projX[i0] - projX[i1]) > ov.width * 0.35) continue;
 
-              const cp = Math.cos(pitch), sp = Math.sin(pitch);
-              const cy = Math.cos(yaw), sy = Math.sin(yaw);
-              const Fx = sy * cp, Fy = sp, Fz = -cy * cp;
-              const rLen = Math.hypot(-Fz, Fx) || 1;
-              const Rx = -Fz / rLen, Ry = 0, Rz = Fx / rLen;
-              const Ux = Ry * Fz - Rz * Fy;
-              const Uy = Rz * Fx - Rx * Fz;
-              const Uz = Rx * Fy - Ry * Fx;
+                    const hiEdge = Math.max(ar.edge[i0], ar.edge[i1], ar.edge[i2], ar.edge[i3]);
+                    const fresh = Math.max(ar.fresh[i0], ar.fresh[i1], ar.fresh[i2], ar.fresh[i3]);
+                    const alphaBase = isScanning ? 0.22 + minC * 0.38 : 0.12 + hiEdge * 0.28;
 
-              const tanY = Math.tan((56 * Math.PI) / 360);
-              const tanX = tanY * (ov.width / ov.height);
-
-              // Project persistent world-space AR vertices into phone screen & accumulate
-              const projX = new Float32Array(AR_COLS * AR_ROWS);
-              const projY = new Float32Array(AR_COLS * AR_ROWS);
-              const projVis = new Uint8Array(AR_COLS * AR_ROWS);
-              const ar = arRef.current;
-              const freshDecay = Math.exp(-dt * 1.9);
-
-              for (let r = 0; r < AR_ROWS; r++) {
-                const el = AR_EL_MIN + (AR_EL_MAX - AR_EL_MIN) * (r / (AR_ROWS - 1));
-                const cosEl = Math.cos(el), sinEl = Math.sin(el);
-                for (let c = 0; c < AR_COLS; c++) {
-                  const idx = r * AR_COLS + c;
-                  ar.fresh[idx] *= freshDecay;
-                  const az = (c / AR_COLS - 0.5) * Math.PI * 2;
-                  const dx = Math.sin(az) * cosEl;
-                  const dy = sinEl;
-                  const dz = -Math.cos(az) * cosEl;
-                  const lz = dx * Fx + dy * Fy + dz * Fz;
-                  if (lz <= 0.2) continue;
-                  const ndcX = (dx * Rx + dy * Ry + dz * Rz) / lz / tanX;
-                  const ndcY = (dx * Ux + dy * Uy + dz * Uz) / lz / tanY;
-                  if (Math.abs(ndcX) > 1.15 || Math.abs(ndcY) > 1.15) continue;
-
-                  const sx = (ndcX * 0.5 + 0.5) * ov.width;
-                  const sy = (0.5 - ndcY * 0.5) * ov.height;
-                  projX[idx] = sx;
-                  projY[idx] = sy;
-                  projVis[idx] = 1;
-
-                  if (Math.abs(ndcX) <= 0.94 && Math.abs(ndcY) <= 0.94) {
-                    const ux = clamp(Math.round((ndcX * 0.5 + 0.5) * (aw - 1)), 1, aw - 2);
-                    const uy = clamp(Math.round((0.5 - ndcY * 0.5) * (ah - 1)), 1, ah - 2);
-                    const eVal = edgeMap[uy * aw + ux];
                     if (isScanning) {
-                      const prevC = ar.conf[idx];
-                      const centerW = clamp(1.0 - Math.hypot(ndcX * 0.72, ndcY * 0.78), 0.2, 1.0);
-                      ar.conf[idx] = Math.min(1, prevC + (0.32 + eVal * 0.75) * centerW * dt * 2.2);
-                      ar.edge[idx] = Math.max(ar.edge[idx] * 0.92, eVal);
-                      if (prevC < 0.28 && ar.conf[idx] >= 0.14) ar.fresh[idx] = 1.0;
-                    } else {
-                      // Standby preview: show subtle live edge triangulation
-                      ar.conf[idx] = 0.35;
-                      ar.edge[idx] = eVal;
+                      og.fillStyle =
+                        fresh > 0.25
+                          ? `rgba(110, 240, 220, ${0.14 * fresh})`
+                          : hiEdge > 0.26
+                            ? `rgba(245, 198, 112, ${0.08 + hiEdge * 0.10})`
+                            : `rgba(38, 185, 155, ${0.06 + minC * 0.07})`;
+                      og.beginPath();
+                      og.moveTo(projX[i0], projY[i0]);
+                      og.lineTo(projX[i1], projY[i1]);
+                      og.lineTo(projX[i3], projY[i3]);
+                      og.lineTo(projX[i2], projY[i2]);
+                      og.closePath();
+                      og.fill();
                     }
-                  }
-                }
-              }
 
-              // Draw Polycam-style world-locked triangles + highlighted architectural edges
-              og.lineWidth = 0.9;
-              for (let r = 0; r < AR_ROWS - 1; r++) {
-                for (let c = 0; c < AR_COLS; c++) {
-                  const c1 = (c + 1) % AR_COLS;
-                  const i0 = r * AR_COLS + c;
-                  const i1 = r * AR_COLS + c1;
-                  const i2 = (r + 1) * AR_COLS + c;
-                  const i3 = (r + 1) * AR_COLS + c1;
-                  if (!projVis[i0] || !projVis[i1] || !projVis[i2] || !projVis[i3]) continue;
-                  const minC = Math.min(ar.conf[i0], ar.conf[i1], ar.conf[i2], ar.conf[i3]);
-                  if (minC < 0.14) continue;
-                  // Skip wrap-around screen-spanning seams
-                  if (Math.abs(projX[i0] - projX[i1]) > ov.width * 0.35) continue;
-
-                  const hiEdge = Math.max(ar.edge[i0], ar.edge[i1], ar.edge[i2], ar.edge[i3]);
-                  const fresh = Math.max(ar.fresh[i0], ar.fresh[i1], ar.fresh[i2], ar.fresh[i3]);
-                  const alphaBase = isScanning ? 0.22 + minC * 0.38 : 0.12 + hiEdge * 0.28;
-
-                  // Subtle translucent scanned surface facet
-                  if (isScanning) {
-                    og.fillStyle =
+                    og.strokeStyle =
                       fresh > 0.25
-                        ? `rgba(110, 240, 220, ${0.14 * fresh})`
+                        ? `rgba(175, 255, 242, ${0.45 + fresh * 0.45})`
                         : hiEdge > 0.26
-                          ? `rgba(245, 198, 112, ${0.08 + hiEdge * 0.10})`
-                          : `rgba(38, 185, 155, ${0.06 + minC * 0.07})`;
+                          ? `rgba(248, 202, 118, ${alphaBase + hiEdge * 0.42})`
+                          : `rgba(72, 218, 178, ${alphaBase})`;
                     og.beginPath();
                     og.moveTo(projX[i0], projY[i0]);
                     og.lineTo(projX[i1], projY[i1]);
                     og.lineTo(projX[i3], projY[i3]);
+                    og.lineTo(projX[i0], projY[i0]);
                     og.lineTo(projX[i2], projY[i2]);
-                    og.closePath();
-                    og.fill();
-                  }
+                    og.lineTo(projX[i3], projY[i3]);
+                    og.stroke();
 
-                  og.strokeStyle =
-                    fresh > 0.25
-                      ? `rgba(175, 255, 242, ${0.45 + fresh * 0.45})`
-                      : hiEdge > 0.26
-                        ? `rgba(248, 202, 118, ${alphaBase + hiEdge * 0.42})`
-                        : `rgba(72, 218, 178, ${alphaBase})`;
-                  og.beginPath();
-                  og.moveTo(projX[i0], projY[i0]);
-                  og.lineTo(projX[i1], projY[i1]);
-                  og.lineTo(projX[i3], projY[i3]);
-                  og.lineTo(projX[i0], projY[i0]);
-                  og.lineTo(projX[i2], projY[i2]);
-                  og.lineTo(projX[i3], projY[i3]);
-                  og.stroke();
-
-                  // Bright architectural corner/edge lock dots
-                  if (hiEdge > 0.34) {
-                    og.fillStyle = "rgba(255, 224, 156, 0.9)";
-                    og.fillRect(projX[i0] - 1.5, projY[i0] - 1.5, 3, 3);
+                    if (hiEdge > 0.34) {
+                      og.fillStyle = "rgba(255, 224, 156, 0.9)";
+                      og.fillRect(projX[i0] - 1.5, projY[i0] - 1.5, 3, 3);
+                    }
                   }
                 }
-              }
 
-              // Subtle center reticle while actively scanning
-              if (isScanning) {
-                const cx = ov.width * 0.5;
-                const cy = ov.height * 0.5;
-                og.strokeStyle = "rgba(248, 212, 138, 0.72)";
-                og.lineWidth = 1.2;
-                og.beginPath();
-                og.arc(cx, cy, 14, 0, Math.PI * 2);
-                og.moveTo(cx - 22, cy);
-                og.lineTo(cx - 8, cy);
-                og.moveTo(cx + 8, cy);
-                og.lineTo(cx + 22, cy);
-                og.moveTo(cx, cy - 22);
-                og.lineTo(cx, cy - 8);
-                og.moveTo(cx, cy + 8);
-                og.lineTo(cx, cy + 22);
-                og.stroke();
+                if (isScanning) {
+                  const cx = ov.width * 0.5;
+                  const cy_ = ov.height * 0.5;
+                  og.strokeStyle = "rgba(248, 212, 138, 0.72)";
+                  og.lineWidth = 1.2;
+                  og.beginPath();
+                  og.arc(cx, cy_, 14, 0, Math.PI * 2);
+                  og.moveTo(cx - 22, cy_);
+                  og.lineTo(cx - 8, cy_);
+                  og.moveTo(cx + 8, cy_);
+                  og.lineTo(cx + 22, cy_);
+                  og.moveTo(cx, cy_ - 22);
+                  og.lineTo(cx, cy_ - 8);
+                  og.moveTo(cx, cy_ + 8);
+                  og.lineTo(cx, cy_ + 22);
+                  og.stroke();
+                }
               }
             }
-          }
 
-          const pSnap = poseRef.current;
-          snap.toBlob(
-            (blob) => {
-              if (!blob) {
-                inFlight = false;
-                return;
-              }
-              const headers: Record<string, string> = {
-                "Content-Type": "image/jpeg",
-                "X-Pose-Valid": pSnap.valid ? "1" : "0",
-                "X-Pose-Yaw": pSnap.yaw.toFixed(5),
-                "X-Pose-Pitch": pSnap.pitch.toFixed(5),
-                "X-Pose-Roll": pSnap.roll.toFixed(5),
-              };
-              void fetch("/api/phone-frame", {
-                method: "POST",
-                headers,
-                body: blob,
-              })
-                .then((r) => {
-                  if (!r.ok) return;
-                  setFramesSent((n) => n + 1);
-                  const now = performance.now();
-                  fpsCounterRef.current.count++;
-                  if (now - fpsCounterRef.current.last >= 1000) {
-                    setSentFps(
-                      Math.round(
-                        (fpsCounterRef.current.count * 1000) / (now - fpsCounterRef.current.last),
-                      ),
-                    );
-                    fpsCounterRef.current = { count: 0, last: now };
-                  }
-                })
-                .catch(() => {})
-                .finally(() => {
+            const pSnap = poseRef.current;
+            snap.toBlob(
+              (blob) => {
+                if (!blob) {
                   inFlight = false;
-                });
-            },
-            "image/jpeg",
-            cfg.quality,
-          );
+                  return;
+                }
+                const ctrl = new AbortController();
+                const abortTimer = window.setTimeout(() => ctrl.abort(), 1800);
+                const headers: Record<string, string> = {
+                  "Content-Type": "image/jpeg",
+                  "X-Pose-Valid": pSnap.valid ? "1" : "0",
+                  "X-Pose-Yaw": pSnap.yaw.toFixed(5),
+                  "X-Pose-Pitch": pSnap.pitch.toFixed(5),
+                  "X-Pose-Roll": pSnap.roll.toFixed(5),
+                };
+                void fetch("/api/phone-frame", {
+                  method: "POST",
+                  headers,
+                  body: blob,
+                  signal: ctrl.signal,
+                  cache: "no-store",
+                })
+                  .then((r) => {
+                    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                    consecutiveFails = 0;
+                    lastOkMs = performance.now();
+                    setTxStatus("ok");
+                    setFramesSent((n) => n + 1);
+                    const now = performance.now();
+                    fpsCounterRef.current.count++;
+                    if (now - fpsCounterRef.current.last >= 1000) {
+                      setSentFps(
+                        Math.round(
+                          (fpsCounterRef.current.count * 1000) / (now - fpsCounterRef.current.last),
+                        ),
+                      );
+                      fpsCounterRef.current = { count: 0, last: now };
+                    }
+                  })
+                  .catch(() => {
+                    consecutiveFails++;
+                    if (consecutiveFails >= 3 || performance.now() - lastOkMs > 2500) {
+                      setTxStatus("stalled");
+                      setSentFps(0);
+                    }
+                  })
+                  .finally(() => {
+                    clearTimeout(abortTimer);
+                    inFlight = false;
+                  });
+              },
+              "image/jpeg",
+              cfg.quality,
+            );
+          } catch {
+            inFlight = false;
+          }
         }, cfg.intervalMs);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -799,6 +821,16 @@ export function PhoneCameraSender() {
             </div>
           )}
         </div>
+
+        {streaming && txStatus === "stalled" && (
+          <div className="rounded-lg border border-red-400/45 bg-red-950/35 p-3 text-[10.5px] leading-relaxed text-red-100">
+            <p className="font-bold text-red-200">⚠ Savienojums ar datoru pārtrūka (pārsūta no jauna…)</p>
+            <p className="mt-1 text-red-100/80">
+              Uz bezsaistes rūtera Android/Xiaomi bieži automātiski pārslēdzas uz 4G/5G! Ieslēdz telefonā{" "}
+              <b>Lidmašīnas režīmu (Airplane Mode)</b> un tad atkal ieslēdz <b>Wi-Fi</b> — signāls vairs nepazudīs!
+            </p>
+          </div>
+        )}
 
         {error && (
           <p className="rounded border border-red-400/35 bg-red-500/10 p-2.5 text-[11px] leading-snug text-red-200">
