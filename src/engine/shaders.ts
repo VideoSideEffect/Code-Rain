@@ -1363,14 +1363,15 @@ void main() {
 
   float breath = sin(uTime * 0.36 + phase * 3.14159);
   // Keep 3D Latvian deity signs majestically upright (Austras Koks, Dievs, Jumis never flip upside down!)
-  // Gentle 3D parallax yaw & subtle atmospheric sway reveal full volumetric relief
-  float yaw = sin(uTime * 0.12) * 0.36;
-  float pitch = sin(uTime * 0.08 + 1.1) * 0.12;
-  float roll = sin(uTime * 0.14 + uSpin * 6.0) * 0.045;
+  // Gentle 3D parallax yaw & subtle atmospheric sway reveal full volumetric relief;
+  // ring == 1 acts as an aligned deep sanctuary depth-echo instead of a counter-tilted clutter copy.
+  float yaw = sin(uTime * 0.12) * 0.28;
+  float pitch = sin(uTime * 0.08 + 1.1) * 0.085;
+  float roll = sin(uTime * 0.14 + uSpin * 6.0) * 0.032;
   if (ring == 1) {
-    yaw = -yaw * 0.72;
-    pitch = -pitch * 0.65;
-    roll = -roll * 1.15;
+    yaw *= 0.85;
+    pitch *= 0.85;
+    roll *= 0.75;
   }
 
   float cy = cos(yaw), sy = sin(yaw);
@@ -1380,8 +1381,8 @@ void main() {
   float cz = cos(roll), sz = sin(roll);
   p.xy = mat2(cz, sz, -sz, cz) * p.xy;
 
-  float scale = uScale * 5.2 * (1.0 + 0.045 * breath) * (ring == 1 ? 1.48 : 1.0);
-  vec3 center = vec3(0.0, 0.7, ring == 1 ? (uGeoDepthZ - 2.8) : uGeoDepthZ);
+  float scale = uScale * 4.85 * (1.0 + 0.035 * breath) * (ring == 1 ? 1.24 : 1.0);
+  vec3 center = vec3(0.0, 2.05, ring == 1 ? (uGeoDepthZ - 2.4) : (uGeoDepthZ + 0.35));
   vec3 pos = p * scale + center;
 
   vec4 st = frameState(pos.xy, 1.8);
@@ -1389,20 +1390,21 @@ void main() {
   if (kineticPulse > 0.02) {
     vec3 dir = normalize(p + vec3(0.0001, 0.0001, 0.0001));
     float ripple = sin(uTime * 1.15 - length(p) * 3.2) * 0.22 + 0.78;
-    pos += dir * kineticPulse * 0.26 * ripple;
+    pos += dir * kineticPulse * 0.24 * ripple;
   }
 
   vec3 ray = goldenLightRays(pos);
-  float twinkle = 0.72 + 0.28 * sin(uTime * 0.75 + float(i) * 0.053);
-  float b = uBright * twinkle * (0.82 + 0.18 * breath) * (ring == 1 ? 0.30 : 0.84);
-  b *= (1.0 + kineticPulse * 0.62 + fxField(pos) * 0.5);
-  b *= (1.0 - 0.92 * viewOcclusion(pos)) * step(uFloor, pos.y);
+  float twinkle = 0.78 + 0.22 * sin(uTime * 0.75 + float(i) * 0.053);
+  float b = uBright * twinkle * (0.86 + 0.14 * breath) * (ring == 1 ? 0.17 : 1.06);
+  b *= (1.0 + kineticPulse * 0.55 + fxField(pos) * 0.45);
+  b *= (1.0 - 0.80 * viewOcclusion(pos)) * step(uFloor, pos.y);
 
-  vec3 col = mix(uGeoColor, uKineticHot, clamp(kineticPulse * 0.78, 0.0, 0.85)) + ray * 0.48;
+  vec3 col = mix(uGeoColor, uKineticHot, clamp(kineticPulse * 0.72, 0.0, 0.82)) + ray * 0.42;
   vColor = col * b;
   vCoc = computeCoc(pos);
   gl_Position = uVP * vec4(pos, 1.0);
-  gl_PointSize = clamp((uPx * (0.068 + kineticPulse * 0.018)) / max(1.0, gl_Position.w), 1.5, 8.5);
+  float ptMul = ring == 1 ? 0.052 : 0.072;
+  gl_PointSize = clamp((uPx * (ptMul + kineticPulse * 0.016)) / max(1.0, gl_Position.w), 1.6, 8.8);
 }`;
 
 export const GEO_FS = `${HEAD}

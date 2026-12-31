@@ -913,8 +913,8 @@ export class Renderer {
       : Math.max(4.5, dist - 2.0);
     const focalDist = Math.max(3.0, baseFocal + s.dofFocusOffset);
     const dofAmount = Math.min(1.8, p.dofBlur * s.dofStrength);
-    const geoCenter = [0, 0.7, p.geoDepthZ];
-    const geoHalf = p.geoScale * 5.2 * 1.3;
+    const geoCenter = [0, 2.05, p.geoDepthZ + 0.35];
+    const geoHalf = p.geoScale * 4.85 * 1.3;
 
     const bindScene = (prog: Program) => {
       prog
