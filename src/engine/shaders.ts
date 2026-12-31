@@ -1361,20 +1361,23 @@ void main() {
   vec3 p = raw.xyz;
   float phase = raw.w;
 
-  float breath = sin(uTime * 0.44 + phase * 3.14159);
-  float a = uTime * uSpin;
-  float yaw = sin(uTime * 0.10) * 0.38 + (uW[2] + uW[3] + uW[4] + uW[5]) * uTime * 0.08;
-  float pitch = sin(uTime * 0.07 + 1.1) * 0.22;
+  float breath = sin(uTime * 0.36 + phase * 3.14159);
+  // Keep 3D Latvian deity signs majestically upright (Austras Koks, Dievs, Jumis never flip upside down!)
+  // Gentle 3D parallax yaw & subtle atmospheric sway reveal full volumetric relief
+  float yaw = sin(uTime * 0.12) * 0.36;
+  float pitch = sin(uTime * 0.08 + 1.1) * 0.12;
+  float roll = sin(uTime * 0.14 + uSpin * 6.0) * 0.045;
   if (ring == 1) {
-    a = -a * 1.35 + 0.5236;
-    yaw = -yaw * 0.85;
+    yaw = -yaw * 0.72;
+    pitch = -pitch * 0.65;
+    roll = -roll * 1.15;
   }
 
   float cy = cos(yaw), sy = sin(yaw);
   p = vec3(p.x * cy + p.z * sy, p.y, -p.x * sy + p.z * cy);
   float cp = cos(pitch), sp = sin(pitch);
   p = vec3(p.x, p.y * cp - p.z * sp, p.y * sp + p.z * cp);
-  float cz = cos(a), sz = sin(a);
+  float cz = cos(roll), sz = sin(roll);
   p.xy = mat2(cz, sz, -sz, cz) * p.xy;
 
   float scale = uScale * 5.2 * (1.0 + 0.045 * breath) * (ring == 1 ? 1.48 : 1.0);
